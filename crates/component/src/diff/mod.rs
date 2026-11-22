@@ -18,7 +18,7 @@ pub use document::{
 };
 pub use parser::{DiffParseError, DiffParseOptions};
 pub use presentation::DiffInlineUnit;
-pub use state::{DiffEvent, DiffState};
+pub use state::{DiffEvent, DiffScrollAnchor, DiffState};
 
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
