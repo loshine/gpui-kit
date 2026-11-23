@@ -661,9 +661,16 @@ fn render_diff(
     state.sync_annotations(&props.annotations.items);
     let viewport_width = state.viewport().width;
     let (content_width, column_width, modified_width, split_offset) = if mode == DiffMode::Split {
-        // The divider column between the sides takes its width first; the
-        // sides share the rest by the split ratio.
-        let available = (viewport_width - divider_width).max(px(0.));
+        // The viewport is measured only once the list has painted. Until then
+        // the columns split the estimated code width, so the first frame does
+        // not draw them collapsed. The divider column between the sides takes
+        // its width first; the sides share the rest by the split ratio.
+        let basis = if viewport_width > px(0.) {
+            viewport_width
+        } else {
+            state.content_width()
+        };
+        let available = (basis - divider_width).max(px(0.));
         let original = available * props.split_ratio;
         let modified = available * (1. - props.split_ratio);
         let overflow =
