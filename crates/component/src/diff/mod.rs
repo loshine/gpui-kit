@@ -2113,6 +2113,9 @@ fn render_cell(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    // Each column clips what does not fit, line numbers included, as each
+    // side's editor does in IDEA; otherwise a column narrower than its line
+    // numbers drew them over the divider and the other column.
     let cell = v_flex()
         .w(if side == DiffSide::Original {
             code.column_width
@@ -2121,6 +2124,7 @@ fn render_cell(
         })
         .min_w_0()
         .flex_shrink_0()
+        .overflow_hidden()
         .when(
             side == DiffSide::Original && code.divider_marker_content.is_none(),
             |this| this.border_r_1().border_color(cx.theme().border),
