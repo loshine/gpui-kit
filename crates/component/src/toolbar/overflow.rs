@@ -104,11 +104,15 @@ impl ToolbarOverflow {
         let subscriptions = [
             // Moving or resizing the window closes the panel.
             cx.observe_window_bounds(window, |this, _, cx| this.close(cx)),
-            // Focus leaving a keyboard-opened panel closes it.
-            cx.on_focus_out(&panel_focus, window, |this, _, _, cx| {
-                if this.opener == Some(ToolbarOverflowOpener::Keyboard) {
-                    this.close(cx);
-                }
+            // Focus leaving a keyboard-opened panel closes it. GPUI reports
+            // focus changes while it draws, when a notify marks views dirty
+            // without asking for another frame, so close after the draw.
+            cx.on_focus_out(&panel_focus, window, |_, _, window, cx| {
+                cx.defer_in(window, |this, _, cx| {
+                    if this.opener == Some(ToolbarOverflowOpener::Keyboard) {
+                        this.close(cx);
+                    }
+                });
             }),
         ];
         Self {
@@ -1007,6 +1011,48 @@ mod tests {
             cx.run_until_parked();
             assert!(!state.read_with(cx, |state, _| state.is_open()));
             assert!(cx.update(|window, _| chevron_focus.is_focused(window)));
+        }
+
+        #[gpui::test]
+        fn tabbing_out_of_a_keyboard_panel_closes_it(cx: &mut TestAppContext) {
+            let (view, cx) = harness(cx, 140.);
+            // Focus events carry focus paths only for the active window.
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            let state = overflow(&view, cx);
+            let chevron_focus = state.read_with(cx, |state, _| state.chevron_focus.clone());
+            cx.update(|window, cx| window.focus(&chevron_focus, cx));
+            cx.run_until_parked();
+            let space = Keystroke::parse("space").unwrap();
+            cx.simulate_event(KeyDownEvent {
+                keystroke: space.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(KeyUpEvent { keystroke: space });
+            cx.run_until_parked();
+            assert_eq!(in_panel("one", cx).unwrap().focused(), Some(true));
+
+            // Tab through the panel's controls: it stays open while focus is
+            // inside, and closes on the press that takes focus out.
+            let panel_focus = state.read_with(cx, |state, _| state.panel_focus.clone());
+            let inside = |cx: &mut VisualTestContext| {
+                cx.update(|window, cx| panel_focus.contains_focused(window, cx))
+            };
+            let mut presses = 0;
+            while inside(cx) {
+                assert!(is_open(&view, cx));
+                assert!(presses < CONTROLS.len(), "Tab never left the panel");
+                // What Tab does in an application's root view.
+                cx.update(|window, cx| window.focus_next(cx));
+                cx.run_until_parked();
+                presses += 1;
+            }
+            assert_eq!(presses, CONTROLS.len());
+            assert!(!is_open(&view, cx));
+            // The close happens while GPUI dispatches focus events in a draw;
+            // a frame must still follow to take the panel off the screen.
+            assert!(in_panel("one", cx).is_none());
         }
     }
 }
