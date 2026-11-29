@@ -223,3 +223,26 @@ fn a_new_diff_in_a_cached_view_lays_out_against_the_viewport(cx: &mut TestAppCon
     let new = bounds(cx, "split-code-new-0");
     assert!(new.right() > px(550.), "{new:?}");
 }
+
+#[gpui::test]
+fn a_split_column_narrower_than_its_line_numbers_clips_them(cx: &mut TestAppContext) {
+    // A column too narrow for its line numbers cuts them off at its edge, as
+    // each side's editor does in IDEA, instead of drawing them over the
+    // divider and the other column, where they still took presses.
+    let (state, host, cx) = open(cx);
+    host.update(cx, |host, cx| {
+        host.width = px(40.);
+        cx.notify();
+    });
+    draw(cx);
+    let column = cx.update(|_, cx| state.read(cx).viewport().width) / 2.;
+    let gutter = bounds(cx, "gutter-old-1");
+    assert!(gutter.right() > column + px(2.), "{gutter:?} {column:?}");
+
+    let x = column + (gutter.right() - column) / 2.;
+    cx.simulate_click(point(x, gutter.center().y), Default::default());
+    assert!(
+        cx.update(|_, cx| state.read(cx).selected_lines().is_none()),
+        "a press outside the original column selected its line"
+    );
+}
