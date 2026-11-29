@@ -422,14 +422,6 @@ struct RowPrepaint {
     open: bool,
 }
 
-impl IntoElement for OverflowRowElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for OverflowRowElement {
     type RequestLayoutState = RowLayout;
     type PrepaintState = RowPrepaint;

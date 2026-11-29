@@ -3,6 +3,7 @@ use std::{ops::Range, sync::Arc};
 use gpui::SharedString;
 
 use super::conflict::DiffConflict;
+use super::mark::{DiffMark, MarkIndex};
 use super::parser::{DiffParseError, DiffParseOptions};
 use super::special_chars;
 use smallvec::{SmallVec, smallvec};
@@ -474,6 +475,8 @@ struct DocumentInner {
     conflicts: Vec<DiffConflict>,
     /// Sides shown as whole documents, see [`DiffFile::with_trailing_lines`].
     documents: [bool; 2],
+    /// The application's marks on a whole document, see [`DiffFile::with_marks`].
+    marks: MarkIndex,
 }
 
 /// One changed file parsed from a unified or Git diff.
@@ -553,6 +556,7 @@ impl DiffFile {
                 patch_ixs,
                 conflicts: Vec::new(),
                 documents: [false; 2],
+                marks: MarkIndex::default(),
             }),
             language: None,
         }
@@ -772,6 +776,39 @@ impl DiffFile {
             .expect("a newly built file is not shared")
             .conflicts = conflicts;
         self
+    }
+
+    /// Marks lines of a file from [`DiffFile::unchanged`], replacing earlier
+    /// marks. Marked lines are colored, stop
+    /// [`super::DiffState::step_change`] and bound collapsed unchanged
+    /// fragments as [`DiffMark`] sets; without marks the whole file is
+    /// unchanged and shows every line. Other files ignore marks.
+    pub fn with_marks(mut self, marks: impl IntoIterator<Item = DiffMark>) -> Self {
+        if self.status() != DiffFileStatus::Unchanged {
+            return self;
+        }
+        let source = self.source(DiffSide::Modified);
+        let contents = self
+            .lines(DiffSide::Modified)
+            .iter()
+            .map(|line| &source[line.source().start..line.content_end()])
+            .collect::<Vec<_>>();
+        let marks = MarkIndex::new(marks.into_iter().collect(), &contents);
+        Arc::make_mut(&mut self.inner).marks = marks;
+        self
+    }
+    /// Marks of a whole document, by line; each line is its own pair.
+    pub(crate) fn marks(&self) -> &MarkIndex {
+        &self.inner.marks
+    }
+    /// Whether collapsing unchanged fragments keeps pair `ix`: a changed pair
+    /// or a line of a mark that is a change or a fold boundary.
+    pub(crate) fn fold_kept(&self, ix: usize) -> bool {
+        self.inner.pairs[ix].changed || self.inner.marks.is_kept(ix)
+    }
+    /// Whether the row of pair `ix` is a change.
+    pub(crate) fn pair_changed(&self, ix: usize) -> bool {
+        self.inner.pairs[ix].changed || self.inner.marks.is_changed(ix)
     }
 
     pub(crate) fn lines_count(&self, side: DiffSide) -> usize {

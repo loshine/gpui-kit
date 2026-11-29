@@ -1,6 +1,9 @@
+use std::{cell::RefCell, rc::Rc};
+
 use gpui::{
-    AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, ScrollDelta,
-    ScrollEvent, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
+    AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _, Render,
+    ScrollDelta, ScrollEvent, Styled as _, TestAppContext, VisualTestContext, Window, div, point,
+    px,
 };
 
 use super::{Diff, DiffScrollAnchor, DiffSide, DiffState, document::fixture, state::DisplayRow};
@@ -247,27 +250,154 @@ fn file_headers_stay_in_the_viewport_under_horizontal_scrolling(cx: &mut TestApp
     }
 }
 
-#[gpui::test]
-fn the_wheel_reports_scrolled_but_step_change_does_not(cx: &mut TestAppContext) {
-    let (state, cx) = long_patch(cx);
-    let scrolled = std::rc::Rc::new(std::cell::Cell::new(0));
-    let _subscription = cx.update(|_, cx| {
-        let scrolled = scrolled.clone();
-        cx.subscribe(&state, move |_, event: &super::DiffEvent, _| {
-            if matches!(event, super::DiffEvent::Scrolled) {
-                scrolled.set(scrolled.get() + 1);
+/// Every [`super::DiffEvent::Scrolled`], by whether it was programmatic.
+fn scroll_events(
+    state: &Entity<DiffState>,
+    cx: &mut VisualTestContext,
+) -> (Rc<RefCell<Vec<bool>>>, gpui::Subscription) {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let subscription = cx.update(|_, cx| {
+        let events = events.clone();
+        cx.subscribe(state, move |_, event: &super::DiffEvent, _| {
+            if let super::DiffEvent::Scrolled { programmatic } = event {
+                events.borrow_mut().push(*programmatic);
             }
         })
     });
+    (events, subscription)
+}
+
+fn take(events: &Rc<RefCell<Vec<bool>>>) -> Vec<bool> {
+    std::mem::take(&mut *events.borrow_mut())
+}
+
+#[gpui::test]
+fn the_wheel_reports_a_user_scroll_and_step_change_a_programmatic_one(cx: &mut TestAppContext) {
+    let (state, cx) = long_patch(cx);
+    let (events, _subscription) = scroll_events(&state, cx);
     state.update(cx, |state, cx| {
         state.step_change(true, None, cx);
     });
     draw(cx);
-    assert_eq!(scrolled.get(), 0);
+    assert_eq!(take(&events), [true]);
     let before = top(&state, cx);
     wheel(cx, 3, -40.);
     assert_ne!(top(&state, cx), before);
-    assert!(scrolled.get() > 0);
+    assert_eq!(take(&events), [false, false, false]);
+}
+
+#[gpui::test]
+fn the_scrollbar_and_the_keyboard_report_user_scrolls(cx: &mut TestAppContext) {
+    let (state, cx) = long_patch(cx);
+    let (events, _subscription) = scroll_events(&state, cx);
+    // What dragging the scrollbar's thumb does to the list.
+    cx.update(|_, cx| {
+        state
+            .read(cx)
+            .list()
+            .set_offset_from_scrollbar(point(px(0.), px(-500.)))
+    });
+    draw(cx);
+    assert_eq!(take(&events), [false]);
+    cx.update(|window, cx| state.read(cx).focus_handle(cx).focus(window, cx));
+    for key in ["pagedown", "down", "end", "home"] {
+        cx.simulate_keystrokes(key);
+        draw(cx);
+        assert_eq!(take(&events), [false], "{key}");
+    }
+    // At either end a key that cannot move the viewport reports nothing.
+    for key in ["up", "end", "down", "pagedown"] {
+        cx.simulate_keystrokes(key);
+        draw(cx);
+        let moved = key == "end";
+        assert_eq!(take(&events).len(), usize::from(moved), "{key}");
+    }
+    // Nothing moves without input.
+    draw(cx);
+    assert!(take(&events).is_empty());
+}
+
+#[gpui::test]
+fn expanding_a_fold_reports_a_user_scroll(cx: &mut TestAppContext) {
+    let original = (1..=300)
+        .map(|ix| format!("line {ix}\n"))
+        .collect::<String>();
+    let modified = original
+        .replace("line 1\n", "line 1 changed\n")
+        .replace("line 300\n", "line 300 changed\n");
+    let (state, cx) = open(cx, &original, &modified);
+    let (events, _subscription) = scroll_events(&state, cx);
+    // Partly past the fold row, which expanding keeps at the top.
+    let fold = cx.update(|_, cx| {
+        state
+            .read(cx)
+            .rows()
+            .iter()
+            .position(|row| matches!(row, DisplayRow::Fold { .. }))
+            .unwrap()
+    });
+    cx.update(|_, cx| {
+        state.read(cx).list().scroll_to(gpui::ListOffset {
+            item_ix: fold,
+            offset_in_item: px(4.),
+        })
+    });
+    draw(cx);
+    take(&events);
+    state.update(cx, |state, cx| {
+        let DisplayRow::Fold { pairs, .. } = state.rows()[fold].clone() else {
+            unreachable!()
+        };
+        state.expand_fold(0, pairs, super::state::FoldExpansion::All, cx);
+    });
+    draw(cx);
+    assert_eq!(take(&events), [false]);
+}
+
+#[gpui::test]
+fn a_position_read_and_set_again_stays(cx: &mut TestAppContext) {
+    let wide = "x".repeat(200);
+    let original = (0..LINES)
+        .map(|ix| format!("old {ix} {wide}\n"))
+        .collect::<String>();
+    let modified = original.replace("old", "new");
+    let (state, cx) = open(cx, &original, &modified);
+    let (events, _subscription) = scroll_events(&state, cx);
+    wheel(cx, 20, -37.);
+    state.update(cx, |state, cx| state.set_horizontal_offset(px(30.), cx));
+    draw(cx);
+    take(&events);
+    let (anchor, horizontal) = cx.update(|_, cx| {
+        let state = state.read(cx);
+        (state.scroll_anchor().unwrap(), state.horizontal_offset())
+    });
+    assert_eq!(horizontal, px(30.));
+    let before = top(&state, cx);
+    state.update(cx, |state, cx| {
+        state.scroll_to_anchor(&anchor, DiffSide::Modified, cx);
+        state.set_horizontal_offset(horizontal, cx);
+    });
+    draw(cx);
+    assert_eq!(top(&state, cx), before);
+    // Nothing moved, so nothing is reported.
+    assert!(take(&events).is_empty());
+    // Elsewhere, both report as programmatic.
+    state.update(cx, |state, cx| {
+        state.scroll_to_anchor(
+            &DiffScrollAnchor {
+                modified: Some(3),
+                original: Some(3),
+                rows_above: 0,
+                offset: px(0.),
+                ..anchor.clone()
+            },
+            DiffSide::Modified,
+            cx,
+        );
+        state.set_horizontal_offset(px(0.), cx);
+    });
+    draw(cx);
+    assert_eq!(take(&events), [true, true]);
 }
 
 fn open<'a>(

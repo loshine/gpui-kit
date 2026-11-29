@@ -10,6 +10,7 @@ use super::{
 
 const PATCH: &str = "diff --git a/first.txt b/first.txt\n--- a/first.txt\n+++ b/first.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\ndiff --git a/second.txt b/second.txt\n--- a/second.txt\n+++ b/second.txt\n@@ -10 +10 @@\n-ten\n+TEN\n";
 
+/// Every event but [`DiffEvent::Scrolled`], which `scroll_tests` covers.
 fn record_events(
     cx: &mut TestAppContext,
     state: &gpui::Entity<DiffState>,
@@ -18,7 +19,9 @@ fn record_events(
     let subscription = cx.update(|cx| {
         let events = events.clone();
         cx.subscribe(state, move |_, event: &DiffEvent, _| {
-            events.borrow_mut().push(event.clone())
+            if !matches!(event, DiffEvent::Scrolled { .. }) {
+                events.borrow_mut().push(event.clone())
+            }
         })
     });
     (events, subscription)

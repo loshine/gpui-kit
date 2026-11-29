@@ -4,6 +4,7 @@
 mod conflict;
 mod decoration;
 mod document;
+mod mark;
 mod parser;
 #[cfg(test)]
 mod parser_tests;
@@ -17,9 +18,10 @@ pub use decoration::{DiffDecoration, DiffGutterMarker, DiffSpanHighlight};
 pub use document::{
     DiffFile, DiffFileStatus, DiffLinePosition, DiffLineRange, DiffSide, DiffTextPosition,
 };
+pub use mark::DiffMark;
 pub use parser::{DiffParseError, DiffParseOptions};
-pub use presentation::DiffInlineUnit;
-pub use state::{DiffEvent, DiffFoldMemory, DiffScrollAnchor, DiffState};
+pub use presentation::{DiffInlineUnit, inline_changes_between};
+pub use state::{DiffEvent, DiffFoldMemory, DiffScrollAnchor, DiffState, DiffVisibleFold};
 
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
@@ -36,7 +38,7 @@ use gpui_base::TestTextExt as _;
 use rust_i18n::t;
 
 use crate::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, IconName, Side, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Copy, SelectAll},
@@ -241,6 +243,7 @@ pub struct Diff {
     change_background: bool,
     soft_wrap: bool,
     split_ratio: f32,
+    scrollbar_side: Side,
     header: HeaderSlots,
     annotations: Rc<Annotations>,
     annotation_content: Option<AnnotationRenderer>,
@@ -280,6 +283,7 @@ impl Diff {
             change_background: true,
             soft_wrap: false,
             split_ratio: 0.5,
+            scrollbar_side: Side::Right,
             header: HeaderSlots::default(),
             annotations: Rc::default(),
             annotation_content: None,
@@ -305,6 +309,13 @@ impl Diff {
     /// Emphasizes syntax once the state has prepared it. Default is true.
     pub fn syntax_highlight(mut self, value: bool) -> Self {
         self.syntax_highlight = value;
+        self
+    }
+    /// Places the vertical scrollbar along the left or right edge. Default
+    /// is [`Side::Right`], over the code; on the left it takes a lane of its
+    /// own beside the code, so the line numbers stay uncovered.
+    pub fn scrollbar_side(mut self, side: Side) -> Self {
+        self.scrollbar_side = side;
         self
     }
     /// Shows a header above each file. Default is true.
@@ -753,12 +764,38 @@ fn render_diff(
     let horizontal = state.horizontal_scroll().clone();
     let scrolled = cx.weak_entity();
     let has_rows = !rows.is_empty();
+    let scrollbar_left = (props.scrollbar_side == Side::Left).then(|| {
+        let width = Scrollbar::themed_track_width(cx);
+        div()
+            .id("diff-scrollbar-lane")
+            .map(|this| {
+                #[cfg(test)]
+                let this = this.debug_selector(|| "diff-scrollbar-lane".into());
+                this
+            })
+            .relative()
+            .flex_shrink_0()
+            .w(width)
+            .when(has_rows, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(Scrollbar::vertical(&scrollbar).viewport_from_layout()),
+                )
+            })
+    });
     let label = match state.files() {
         [file] => t!("Diff.Viewer", name = file.path().as_str()).to_string(),
         files => t!("Diff.ViewerFiles", count = files.len()).to_string(),
     };
     let body = div()
         .id("diff-body")
+        .map(|this| {
+            #[cfg(test)]
+            let this = this.debug_selector(|| "diff-body".into());
+            this
+        })
         .relative()
         .min_h_0()
         .min_w_0()
@@ -788,7 +825,7 @@ fn render_diff(
                     )
                     .on_scroll(move |_, cx| {
                         scrolled
-                            .update(cx, |_, cx| cx.emit(DiffEvent::Scrolled))
+                            .update(cx, |state, cx| state.report_scroll(false, cx))
                             .ok();
                     }),
                 )
@@ -804,16 +841,16 @@ fn render_diff(
                 ScrollableMask::new(Axis::Horizontal, &horizontal).id("diff-horizontal-wheel"),
             )
         })
-        .when(has_rows, |this| {
+        .when(has_rows && scrollbar_left.is_none(), |this| {
             this.child(
                 div()
                     .absolute()
                     .inset_0()
                     .child(Scrollbar::vertical(&scrollbar).viewport_from_layout()),
             )
-            .when(!soft_wrap, |this| {
-                this.child(Scrollbar::horizontal(&horizontal))
-            })
+        })
+        .when(has_rows && !soft_wrap, |this| {
+            this.child(Scrollbar::horizontal(&horizontal))
         })
         // A line-number drag may finish anywhere, including outside the body.
         .on_mouse_up(
@@ -824,6 +861,8 @@ fn render_diff(
             MouseButton::Left,
             cx.listener(|this, _, _, cx| this.end_line_selection(cx)),
         )
+        // Keyboard scrolls may run past either end until the list lays out
+        // again, so the paint reports where they end up.
         .on_action(cx.listener(|this, _: &ScrollUp, window, cx| {
             if !body_focused(this, window, cx) {
                 return;
@@ -921,7 +960,7 @@ fn render_diff(
                     // unless the view itself is notified.
                     let view = window.current_view();
                     move |bounds, window, cx| {
-                        let changed = state.update(cx, |state, _| {
+                        let changed = state.update(cx, |state, cx| {
                             // Runs after the list's prepaint, which drops
                             // every row height when its width changes.
                             let rehinted = state.keep_row_height_hint();
@@ -940,7 +979,9 @@ fn render_diff(
                                     mode,
                                 )
                             };
-                            state.record_paint(bounds.size, painted) || rehinted
+                            let changed = state.record_paint(bounds.size, painted) || rehinted;
+                            state.report_painted_scroll(cx);
+                            changed
                         });
                         // A notify while the window draws asks for no frame,
                         // so a diff drawn for the first time would keep the
@@ -986,7 +1027,20 @@ fn render_diff(
         .text_sm()
         .border_1()
         .border_color(cx.theme().border)
-        .child(body)
+        .map(|this| match scrollbar_left {
+            // The lane is as wide as the track, which draws along its right edge.
+            Some(lane) => this.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(lane)
+                    .child(body),
+            ),
+            None => this.child(body),
+        })
         .refine_style(&props.style)
         .into_any_element()
 }
@@ -1638,6 +1692,33 @@ fn render_conflict(
 }
 
 /// The color that marks lines of a conflict part.
+/// The opacity of a changed line's background over its change color; a
+/// marked document line uses it over its mark's color.
+pub const CHANGE_BACKGROUND_OPACITY: f32 = 0.12;
+
+/// The lines a marked document draws at the boundaries above and, after the
+/// last line, below the line `ix`.
+fn gap_lines(
+    document: &DiffFile,
+    side: DiffSide,
+    ix: usize,
+    code: &CodePresentation,
+) -> impl Iterator<Item = AnyElement> {
+    let marks = document.marks();
+    let last = ix + 1 == document.lines_count(side);
+    let above = marks.gap_at(ix).filter(|_| side == DiffSide::Modified);
+    let below = marks
+        .gap_at(ix + 1)
+        .filter(|_| side == DiffSide::Modified && last);
+    let thickness = (code.row_height / 16.).max(px(1.)).round();
+    [(above, true), (below, false)]
+        .into_iter()
+        .filter_map(move |(color, top)| {
+            let line = div().absolute().left_0().right_0().h(thickness).bg(color?);
+            Some(if top { line.top_0() } else { line.bottom_0() }.into_any_element())
+        })
+}
+
 fn conflict_tint(part: Option<ConflictPart>, cx: &App) -> Hsla {
     match part {
         Some(ConflictPart::Current) => cx.theme().success,
@@ -1829,7 +1910,9 @@ fn render_empty_line(file: usize, side: DiffSide, code: &CodePresentation, cx: &
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(code.font_size)
         .line_height(code.row_height)
-        .when(code.change_background, |this| this.bg(status.opacity(0.12)))
+        .when(code.change_background, |this| {
+            this.bg(status.opacity(CHANGE_BACKGROUND_OPACITY))
+        })
         .when(code.line_number, |this| {
             this.child(
                 div().flex_shrink_0().w(code.gutter_width).pr_1().child(
@@ -2251,16 +2334,24 @@ fn line_highlights(
         }
         _ => Vec::new(),
     };
+    let emphasis = HighlightStyle {
+        background_color: Some(status.opacity(0.3)),
+        ..Default::default()
+    };
     if changed && let Some(presentation) = presentation {
-        highlights.extend(presentation.inline_changes(line, side, ix).map(|range| {
-            (
-                range,
-                HighlightStyle {
-                    background_color: Some(status.opacity(0.3)),
-                    ..Default::default()
-                },
-            )
-        }));
+        highlights.extend(
+            presentation
+                .inline_changes(line, side, ix)
+                .map(|range| (range, emphasis)),
+        );
+    }
+    if changed && side == DiffSide::Modified {
+        highlights.extend(
+            code.files[file]
+                .marks()
+                .emphasis(ix)
+                .map(|range| (line.display_range(range), emphasis)),
+        );
     }
     if selected {
         highlights.push((
@@ -2377,8 +2468,16 @@ fn code_line(
                 .and_then(|conflict| conflict.part_of(ix))
         })
         .flatten();
+    // A marked document line takes its mark's color, painted like a change.
+    let mark = document
+        .marks()
+        .mark(ix)
+        .filter(|_| side == DiffSide::Modified);
+    let mark_color = mark.and_then(|mark| mark.color());
     let status = if conflict_part.is_some() {
         conflict_tint(conflict_part, cx)
+    } else if let Some(color) = mark_color {
+        color
     } else if side == DiffSide::Original {
         cx.theme().danger
     } else {
@@ -2391,7 +2490,8 @@ fn code_line(
                 .iter()
                 .flatten()
                 .any(|(side, ix)| ix.is_some_and(|ix| code.is_selected(file, *side, ix))));
-    let highlights = line_highlights(file, side, ix, changed, selected, status, &code, cx);
+    let tinted = changed || mark_color.is_some();
+    let highlights = line_highlights(file, side, ix, tinted, selected, status, &code, cx);
     // An unchanged Unified row shows one source line for both sides; follow
     // the side a text selection started on so its offsets stay consistent.
     let (text_side, text_ix) = if code.mode == DiffMode::Unified
@@ -2604,9 +2704,11 @@ fn code_line(
         .font_family(cx.theme().mono_font_family.clone())
         .text_size(code.font_size)
         .line_height(code.row_height)
-        .when(changed && code.change_background, |this| {
-            this.bg(status.opacity(0.12))
-        })
+        .when(
+            (changed || mark_color.is_some()) && code.change_background,
+            |this| this.bg(status.opacity(CHANGE_BACKGROUND_OPACITY)),
+        )
+        .children(gap_lines(document, side, ix, &code))
         // An overlay, so the change background shows through a translucent fill.
         .when_some(decoration, |this, background| {
             this.child(div().absolute().inset_0().bg(background))
@@ -2814,15 +2916,21 @@ mod fold_tests;
 #[cfg(test)]
 mod header_tests;
 #[cfg(test)]
+mod mark_tests;
+#[cfg(test)]
 mod newline_tests;
 #[cfg(test)]
 mod pointer_tests;
 #[cfg(test)]
 mod one_side_tests;
 #[cfg(test)]
+mod position_tests;
+#[cfg(test)]
 mod review_tests;
 #[cfg(test)]
 mod scroll_tests;
+#[cfg(test)]
+mod scrollbar_tests;
 #[cfg(test)]
 mod selection_tests;
 #[cfg(test)]
