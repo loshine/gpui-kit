@@ -274,6 +274,25 @@ fn inline_changes(
     ]
 }
 
+/// Byte ranges that differ between two lines, on each side, as a two-sided
+/// diff emphasizes changed parts of a line paired with another: in `unit`s,
+/// with runs separated only by whitespace joined in word mode, and nothing
+/// when the lines have too little in common. Lines are compared without their
+/// line breaks.
+pub fn inline_changes_between(
+    old: &str,
+    new: &str,
+    unit: DiffInlineUnit,
+) -> [Vec<Range<usize>>; 2] {
+    let (old, new) = changed_runs(old, new, unit);
+    let widen = |runs: Vec<Range<u32>>| {
+        runs.into_iter()
+            .map(|run| run.start as usize..run.end as usize)
+            .collect()
+    };
+    [widen(old), widen(new)]
+}
+
 /// Byte ranges that differ between two lines, on each side.
 pub(crate) fn changed_runs(
     old: &str,
@@ -447,6 +466,46 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn the_public_comparison_matches_paired_lines() {
+        let pairs = [
+            ("let total = price * count;", "let total = cost * quantity;"),
+            ("beta from main", "beta resolved"),
+            ("old value here", "new value here"),
+            ("alpha", "zzzzzzzzz"),
+            ("naïve café", "naïve cafe"),
+        ];
+        for unit in [DiffInlineUnit::Word, DiffInlineUnit::Character] {
+            for (old, new) in pairs {
+                let file = DiffFile::parse(&format!(
+                    "--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-{old}\n+{new}\n"
+                ))
+                .unwrap()
+                .remove(0);
+                let options = PresentationOptions {
+                    inline_unit: Some(unit),
+                    ..OPTIONS
+                };
+                let presentation = FilePresentation::prepare(
+                    &file,
+                    options,
+                    &mut SyntaxHighlighters::default(),
+                    None,
+                );
+                let paired = [DiffSide::Original, DiffSide::Modified].map(|side| {
+                    presentation
+                        .inline_changes(&file.lines(side)[0], side, 0)
+                        .collect::<Vec<_>>()
+                });
+                assert_eq!(
+                    inline_changes_between(old, new, unit),
+                    paired,
+                    "{unit:?} {old:?} {new:?}"
+                );
+            }
+        }
     }
 
     #[test]

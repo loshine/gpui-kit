@@ -7,9 +7,9 @@ use std::{
 };
 
 use gpui::{
-    App, AppContext as _, Context, ElementId, EventEmitter, FocusHandle, Focusable, HighlightStyle,
-    ListAlignment, ListOffset, ListState, Pixels, ScrollHandle, SharedString, Size, Subscription,
-    Task, Window, WindowId, point, px,
+    App, AppContext as _, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable,
+    HighlightStyle, ListAlignment, ListOffset, ListState, Pixels, ScrollHandle, SharedString, Size,
+    Subscription, Task, Window, WindowId, point, px,
 };
 use gpui_base::{TextSelection, TextSelectionContentKey, TextSelectionEvent, TextSelectionHandle};
 
@@ -92,9 +92,26 @@ pub enum DiffEvent {
     /// The user resolved a merge conflict, or undid its resolution; read it
     /// with [`DiffState::conflict_resolution`].
     ConflictResolved(SharedString, usize),
-    /// The user scrolled the rows with the wheel or trackpad. Programmatic
-    /// scrolls, such as [`DiffState::step_change`], do not report it.
-    Scrolled,
+    /// The viewport moved: its [`DiffState::scroll_anchor`] or
+    /// [`DiffState::horizontal_offset`] changed.
+    Scrolled {
+        /// Whether a [`DiffState`] method moved it, such as
+        /// [`DiffState::scroll_to_anchor`] or [`DiffState::step_change`],
+        /// rather than the user's wheel, trackpad, scrollbar, keyboard or
+        /// click in the diff.
+        programmatic: bool,
+    },
+    /// The user expanded a collapsed fold of unchanged lines, or folded an
+    /// expanded level again from its anchor.
+    FoldChanged {
+        /// The lines the fold hid, on the modified side, or on the original
+        /// side when it hid none there.
+        lines: DiffLineRange,
+        /// How many expanded levels hold it: 0 for an outermost fold.
+        level: usize,
+        /// Whether it expanded, rather than folded.
+        expanded: bool,
+    },
 }
 
 /// Inputs that determine row heights and content width.
@@ -266,6 +283,11 @@ pub struct DiffState {
     change_rows: Vec<usize>,
     list: ListState,
     horizontal_scroll: ScrollHandle,
+    /// The viewport last reported with [`DiffEvent::Scrolled`].
+    reported_scroll: (Option<DiffScrollAnchor>, Pixels),
+    /// Whether a method moved the viewport since the last paint, so a move
+    /// the paint finds, such as the list clamping it, is programmatic too.
+    programmatic_scroll: bool,
     focus: FocusHandle,
     selection: TextSelectionHandle,
     geometry: Rc<RefCell<SelectionGeometry>>,
@@ -402,6 +424,8 @@ impl DiffState {
             change_rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(0.)),
             horizontal_scroll: ScrollHandle::new(),
+            reported_scroll: (None, px(0.)),
+            programmatic_scroll: false,
             focus,
             selection,
             geometry,
@@ -428,6 +452,17 @@ impl DiffState {
             _selection_subscription,
         };
         state.rebuild(true);
+        state.reported_scroll = state.scroll_snapshot();
+        // A wheel or trackpad scroll moves the list in place; read it once
+        // the list is no longer borrowed.
+        let weak = cx.weak_entity();
+        state.list.set_scroll_handler(move |_, _, cx| {
+            let weak = weak.clone();
+            cx.defer(move |cx| {
+                weak.update(cx, |state, cx| state.report_scroll(false, cx))
+                    .ok();
+            });
+        });
         state
     }
 
@@ -682,10 +717,129 @@ impl DiffState {
     pub(crate) fn viewport(&self) -> Size<Pixels> {
         self.viewport
     }
-    /// The width rows need to show their longest line.
-    #[cfg(test)]
-    pub(crate) fn row_height(&self) -> Option<Pixels> {
+    /// The height a code row is laid out at, before rounding to whole
+    /// pixels, once the diff has been laid out.
+    pub fn row_height(&self) -> Option<Pixels> {
         self.row_height
+    }
+    /// The rows' viewport in window coordinates, as last laid out.
+    pub fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.list.viewport_bounds()
+    }
+
+    /// The top of the row showing a source line, relative to the viewport's
+    /// top: the row of the fold hiding it while collapsed. Rows the diff has
+    /// not laid out are placed by the code row height from the nearest laid
+    /// out row. `None` before the first layout or for a line without a row,
+    /// such as one of a collapsed file.
+    pub fn line_y(&self, position: &DiffLinePosition) -> Option<Pixels> {
+        self.row_y(self.source_row(position)?)
+    }
+
+    /// The one-based source lines of the file at `path` on `side` whose rows,
+    /// or folds, are at least partly in the viewport, with an exclusive end.
+    pub fn visible_lines(&self, path: &str, side: DiffSide) -> Option<Range<usize>> {
+        let file = self.file_ix(path)?;
+        let document = &self.files[file];
+        let mut lines: Option<Range<usize>> = None;
+        for row in self.visible_rows() {
+            let ixs = match &self.rows[row] {
+                DisplayRow::Code {
+                    file: row_file,
+                    original,
+                    modified,
+                    ..
+                } if *row_file == file => {
+                    let ix = match side {
+                        DiffSide::Original => *original,
+                        DiffSide::Modified => *modified,
+                    };
+                    ix.map(|ix| ix..ix + 1)
+                }
+                DisplayRow::Fold {
+                    file: row_file,
+                    pairs,
+                } if *row_file == file => pair_lines(document, pairs, side),
+                _ => None,
+            };
+            if let Some(ixs) = ixs {
+                let numbers = document.line_number(side, ixs.start)
+                    ..document.line_number(side, ixs.end - 1) + 1;
+                lines = Some(match lines {
+                    Some(lines) => lines.start.min(numbers.start)..lines.end.max(numbers.end),
+                    None => numbers,
+                });
+            }
+        }
+        lines
+    }
+
+    /// The fold rows at least partly in the viewport, from the top.
+    pub fn visible_folds(&self) -> Vec<DiffVisibleFold> {
+        self.visible_rows()
+            .filter_map(|row| {
+                let DisplayRow::Fold { file, pairs } = &self.rows[row] else {
+                    return None;
+                };
+                let document = &self.files[*file];
+                let lines = [DiffSide::Original, DiffSide::Modified].map(|side| {
+                    pair_lines(document, pairs, side).map(|ixs| {
+                        document.line_number(side, ixs.start)
+                            ..document.line_number(side, ixs.end - 1) + 1
+                    })
+                });
+                // Each expanded level holding the fold is one level out.
+                let level = self.fold_anchors.get(*file).map_or(0, |anchors| {
+                    anchors
+                        .iter()
+                        .filter(|(_, level)| level.start <= pairs.start && pairs.end <= level.end)
+                        .count()
+                });
+                Some(DiffVisibleFold {
+                    path: document.path().clone(),
+                    lines,
+                    level,
+                    y: self.row_y(row)?,
+                })
+            })
+            .collect()
+    }
+
+    /// The rows from the viewport's top down to the first one below it.
+    fn visible_rows(&self) -> impl Iterator<Item = usize> + '_ {
+        let height = self.list.viewport_bounds().size.height;
+        let top = self.list.logical_scroll_top().item_ix;
+        (top..self.rows.len()).take_while(move |row| self.row_y(*row).is_some_and(|y| y < height))
+    }
+
+    /// The top of row `row` relative to the viewport's top.
+    fn row_y(&self, row: usize) -> Option<Pixels> {
+        // Rows are laid out at whole pixels; step by a laid out row's height.
+        let mut step = self.row_height?;
+        let viewport = self.list.viewport_bounds();
+        let top = self.list.logical_scroll_top();
+        let measured = |bounds: Bounds<Pixels>| Some(bounds.size.height).filter(|h| *h > px(0.));
+        if row < top.item_ix {
+            if let Some(height) = self.list.bounds_for_item(top.item_ix).and_then(measured) {
+                step = height;
+            }
+            return Some(-top.offset_in_item - step * (top.item_ix - row) as f32);
+        }
+        // The laid out rows run down from the top; past them, or well below
+        // the viewport, rows follow at the step.
+        let (mut known, mut y) = (top.item_ix, -top.offset_in_item);
+        while known <= row && y < viewport.size.height * 2. {
+            let Some(bounds) = self.list.bounds_for_item(known) else {
+                break;
+            };
+            if known == row {
+                return Some(bounds.top() - viewport.top());
+            }
+            step = measured(bounds).unwrap_or(step);
+            known += 1;
+            y = bounds.bottom() - viewport.top();
+        }
+        Some(y + step * (row - known) as f32)
     }
     pub(crate) fn content_width(&self) -> Pixels {
         self.content_width
@@ -732,6 +886,7 @@ impl DiffState {
         self.rebuild(true);
         self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
         self.ensure_presentation(cx);
+        self.report_scroll(true, cx);
         cx.notify();
     }
 
@@ -748,6 +903,7 @@ impl DiffState {
         }
         self.rebuild_at_anchor();
         self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
+        self.report_scroll(true, cx);
         cx.notify();
     }
 
@@ -769,6 +925,7 @@ impl DiffState {
         self.context_lines = lines;
         self.expanded.iter_mut().for_each(Vec::clear);
         self.rebuild_at_anchor();
+        self.report_scroll(true, cx);
         cx.notify();
     }
 
@@ -778,6 +935,7 @@ impl DiffState {
             *expanded = vec![0..file.pairs().len()];
         }
         self.rebuild_at_anchor();
+        self.report_scroll(true, cx);
         cx.notify();
     }
 
@@ -785,12 +943,23 @@ impl DiffState {
     pub fn collapse_unchanged(&mut self, cx: &mut Context<Self>) {
         self.expanded.iter_mut().for_each(Vec::clear);
         self.rebuild_at_anchor();
+        self.report_scroll(true, cx);
         cx.notify();
     }
 
     /// Collapses the file at `path` to its header, or expands it, without
     /// emitting a user event.
     pub fn set_file_collapsed(&mut self, path: &str, collapsed: bool, cx: &mut Context<Self>) {
+        self.collapse_file(path, collapsed, true, cx);
+    }
+
+    fn collapse_file(
+        &mut self,
+        path: &str,
+        collapsed: bool,
+        programmatic: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(file) = self.file_ix(path) else {
             return;
         };
@@ -802,6 +971,7 @@ impl DiffState {
         };
         if changed {
             self.rebuild_at_anchor();
+            self.report_scroll(programmatic, cx);
             cx.notify();
         }
     }
@@ -824,6 +994,17 @@ impl DiffState {
         resolution: Option<DiffConflictResolution>,
         cx: &mut Context<Self>,
     ) {
+        self.set_resolution(path, ix, resolution, true, cx);
+    }
+
+    fn set_resolution(
+        &mut self,
+        path: &str,
+        ix: usize,
+        resolution: Option<DiffConflictResolution>,
+        programmatic: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(file) = self.file_ix(path) else {
             return;
         };
@@ -837,6 +1018,7 @@ impl DiffState {
         };
         if previous != resolution {
             self.rebuild_at_anchor();
+            self.report_scroll(programmatic, cx);
             cx.notify();
         }
     }
@@ -962,6 +1144,7 @@ impl DiffState {
         }
         if self.expand_line(&position).is_some() {
             self.reveal_line(&position);
+            self.report_scroll(true, cx);
             cx.notify();
         }
     }
@@ -981,6 +1164,43 @@ impl DiffState {
             rows_above: ix - top.item_ix,
             offset: top.offset_in_item,
         })
+    }
+
+    /// How far the code is scrolled sideways, from zero at its left edge.
+    pub fn horizontal_offset(&self) -> Pixels {
+        -self.horizontal_scroll.offset().x
+    }
+
+    /// Scrolls the code sideways to `offset` from its left edge, as far as it
+    /// overflows the viewport.
+    pub fn set_horizontal_offset(&mut self, offset: Pixels, cx: &mut Context<Self>) {
+        let current = self.horizontal_scroll.offset();
+        self.horizontal_scroll
+            .set_offset(point(-offset.max(px(0.)), current.y));
+        self.report_scroll(true, cx);
+        cx.notify();
+    }
+
+    fn scroll_snapshot(&self) -> (Option<DiffScrollAnchor>, Pixels) {
+        (self.scroll_anchor(), self.horizontal_offset())
+    }
+
+    /// Reports [`DiffEvent::Scrolled`] if the viewport moved since the last
+    /// report.
+    pub(crate) fn report_scroll(&mut self, programmatic: bool, cx: &mut Context<Self>) {
+        self.programmatic_scroll = programmatic;
+        let snapshot = self.scroll_snapshot();
+        if snapshot != self.reported_scroll {
+            self.reported_scroll = snapshot;
+            cx.emit(DiffEvent::Scrolled { programmatic });
+        }
+    }
+
+    /// Reports a move found when the diff paints, such as a scrollbar drag,
+    /// or the list or the sideways scroll clamping an offset set earlier.
+    pub(crate) fn report_painted_scroll(&mut self, cx: &mut Context<Self>) {
+        self.report_scroll(self.programmatic_scroll, cx);
+        self.programmatic_scroll = false;
     }
 
     /// Restores an anchor from [`Self::scroll_anchor`] by its line on `side`,
@@ -1027,6 +1247,7 @@ impl DiffState {
             item_ix,
             offset_in_item: anchor.offset,
         });
+        self.report_scroll(true, cx);
         cx.notify();
     }
 
@@ -1042,6 +1263,7 @@ impl DiffState {
             item_ix,
             offset_in_item: px(0.),
         });
+        self.report_scroll(true, cx);
         cx.notify();
     }
 
@@ -1071,6 +1293,7 @@ impl DiffState {
             item_ix: target,
             offset_in_item: px(0.),
         });
+        self.report_scroll(true, cx);
         cx.notify();
         self.row_position(target)
     }
@@ -1091,7 +1314,9 @@ impl DiffState {
                 if forward {
                     groups.get(at).copied()
                 } else {
-                    let inside = at > 0 && self.group_holds(groups[at - 1], row);
+                    // An empty mark's stop is an unchanged row.
+                    let inside =
+                        at > 0 && (groups[at - 1] == row || self.group_holds(groups[at - 1], row));
                     let current = if inside { at - 1 } else { at };
                     current
                         .checked_sub(1)
@@ -1201,20 +1426,136 @@ impl DiffState {
         segments
     }
 
-    /// Folds an expanded nested level again; deeper levels keep their state.
+    /// Folds an expanded nested level again from its anchor; deeper levels
+    /// keep their state.
     pub(crate) fn collapse_fold(
         &mut self,
         file: usize,
         level: Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        if file >= self.files.len() {
+        let depth = self.fold_depth(file, &level);
+        if self.fold_level(file, level.clone()) {
+            self.report_scroll(false, cx);
+            self.emit_fold_changed(file, &level, depth, false, cx);
+            cx.notify();
+        }
+    }
+
+    /// The index of nested level `level` in its unchanged range, outermost
+    /// first; 0 without nested folds.
+    fn fold_depth(&self, file: usize, level: &Range<usize>) -> usize {
+        if !self.nested_folds {
+            return 0;
+        }
+        fold_segments(
+            &self.files[file],
+            self.context_lines,
+            self.min_collapsed_lines,
+        )
+        .iter()
+        .find_map(|segment| segment.levels.iter().position(|range| range == level))
+        .unwrap_or(0)
+    }
+
+    fn emit_fold_changed(
+        &self,
+        file: usize,
+        pairs: &Range<usize>,
+        level: usize,
+        expanded: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let document = &self.files[file];
+        let Some((side, ixs)) = [DiffSide::Modified, DiffSide::Original]
+            .into_iter()
+            .find_map(|side| Some((side, pair_lines(document, pairs, side)?)))
+        else {
             return;
+        };
+        cx.emit(DiffEvent::FoldChanged {
+            lines: DiffLineRange::new(
+                document.path().clone(),
+                side,
+                document.line_number(side, ixs.start),
+                document.line_number(side, ixs.end - 1),
+            ),
+            level,
+            expanded,
+        });
+    }
+
+    /// The pair showing a source line, by file.
+    fn line_pair(&self, position: &DiffLinePosition) -> Option<(usize, usize)> {
+        let file = self.file_ix(position.path())?;
+        let document = &self.files[file];
+        let ix = document.line_index(position.side(), position.line())?;
+        let pair = document
+            .pairs()
+            .iter()
+            .position(|pair| match position.side() {
+                DiffSide::Original => pair.original() == Some(ix),
+                DiffSide::Modified => pair.modified() == Some(ix),
+            })?;
+        Some((file, pair))
+    }
+
+    /// Expands the collapsed fold hiding `position` by one nested level, as
+    /// clicking it does, without emitting a user event. Returns whether a
+    /// fold expanded; a line outside every collapsed fold changes nothing.
+    pub fn expand_fold_at(&mut self, position: &DiffLinePosition, cx: &mut Context<Self>) -> bool {
+        let Some(row) = self.source_row(position) else {
+            return false;
+        };
+        let DisplayRow::Fold { file, pairs } = self.rows[row].clone() else {
+            return false;
+        };
+        self.reveal(file, pairs, FoldExpansion::All);
+        self.report_scroll(true, cx);
+        cx.notify();
+        true
+    }
+
+    /// Folds again nested level `level` of the unchanged range holding
+    /// `position`, where 0 is the outermost, as its anchor does, without
+    /// emitting a user event; deeper levels keep their state. Returns whether
+    /// the level folded; a level that is not expanded changes nothing.
+    pub fn collapse_fold_level_at(
+        &mut self,
+        position: &DiffLinePosition,
+        level: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((file, pair)) = self.line_pair(position) else {
+            return false;
+        };
+        let segments = fold_segments(
+            &self.files[file],
+            self.context_lines,
+            self.min_collapsed_lines,
+        );
+        let Some(range) = segments
+            .iter()
+            .find(|segment| segment.range.contains(&pair))
+            .and_then(|segment| segment.open_levels(&self.expanded[file]).nth(level))
+            .cloned()
+        else {
+            return false;
+        };
+        self.fold_level(file, range);
+        self.report_scroll(true, cx);
+        cx.notify();
+        true
+    }
+
+    fn fold_level(&mut self, file: usize, level: Range<usize>) -> bool {
+        if file >= self.files.len() {
+            return false;
         }
         self.explicit_levels(file);
         self.expanded[file].retain(|expanded| *expanded != level);
         self.rebuild_at_anchor();
-        cx.notify();
+        true
     }
 
     /// Folds again the innermost expanded nested level holding `position`.
@@ -1256,7 +1597,9 @@ impl DiffState {
         }) else {
             return false;
         };
-        self.collapse_fold(file, level, cx);
+        self.fold_level(file, level);
+        self.report_scroll(true, cx);
+        cx.notify();
         true
     }
 
@@ -1304,6 +1647,7 @@ impl DiffState {
         }
         self.expanded[file] = expanded;
         self.rebuild_at_anchor();
+        self.report_scroll(true, cx);
         cx.notify();
     }
 
@@ -1332,7 +1676,7 @@ impl DiffState {
         }
     }
 
-    /// Reveals part or all of a collapsed unchanged range.
+    /// Reveals part or all of a collapsed unchanged range from its fold row.
     pub(crate) fn expand_fold(
         &mut self,
         file: usize,
@@ -1340,6 +1684,23 @@ impl DiffState {
         expansion: FoldExpansion,
         cx: &mut Context<Self>,
     ) {
+        if file >= self.files.len() {
+            return;
+        }
+        let depth = self.fold_depth(file, &pairs);
+        let revealed = self.reveal(file, pairs, expansion);
+        self.report_scroll(false, cx);
+        self.emit_fold_changed(file, &revealed, depth, true, cx);
+        cx.notify();
+    }
+
+    /// Reveals part or all of a collapsed range; returns the pairs revealed.
+    fn reveal(
+        &mut self,
+        file: usize,
+        pairs: Range<usize>,
+        expansion: FoldExpansion,
+    ) -> Range<usize> {
         let lines = self.expansion_lines;
         let revealed = match expansion {
             FoldExpansion::All => pairs,
@@ -1347,10 +1708,10 @@ impl DiffState {
             FoldExpansion::Down => pairs.start..(pairs.start + lines).min(pairs.end),
         };
         if let Some(expanded) = self.expanded.get_mut(file) {
-            expanded.push(revealed);
+            expanded.push(revealed.clone());
             self.rebuild_at_anchor();
-            cx.notify();
         }
+        revealed
     }
 
     /// Resolves a conflict from its heading and reports the user's change.
@@ -1362,7 +1723,7 @@ impl DiffState {
         cx: &mut Context<Self>,
     ) {
         let path = self.files[file].path().clone();
-        self.resolve_conflict(&path, ix, resolution, cx);
+        self.set_resolution(&path, ix, resolution, false, cx);
         cx.emit(DiffEvent::ConflictResolved(path, ix));
     }
 
@@ -1370,7 +1731,7 @@ impl DiffState {
     pub(crate) fn toggle_file_collapsed(&mut self, file: usize, cx: &mut Context<Self>) {
         let path = self.files[file].path().clone();
         let collapsed = !self.collapsed.contains(&path);
-        self.set_file_collapsed(&path, collapsed, cx);
+        self.collapse_file(&path, collapsed, false, cx);
         cx.emit(if collapsed {
             DiffEvent::FileCollapsed(path)
         } else {
@@ -1758,6 +2119,7 @@ impl DiffState {
                 item_ix: ix,
                 offset_in_item: px(0.),
             });
+            self.report_scroll(true, cx);
             cx.notify();
         }
     }
@@ -1870,7 +2232,7 @@ impl DiffState {
         self.fold_anchors = self.project_fold_anchors();
         let rows = self.project_rows();
         self.file_rows = source_rows(&self.files, &rows);
-        self.change_rows = changed_groups(&rows);
+        self.change_rows = change_rows(&self.files, &rows, &self.file_rows);
         self.header_rows = rows
             .iter()
             .enumerate()
@@ -1904,7 +2266,7 @@ impl DiffState {
             }
             if file.pairs().is_empty() {
                 rows.push(DisplayRow::Notice(ix));
-            } else if file.status() == DiffFileStatus::Unchanged {
+            } else if file.status() == DiffFileStatus::Unchanged && file.marks().is_empty() {
                 rows.extend((0..file.pairs().len()).map(|line| DisplayRow::Code {
                     file: ix,
                     original: None,
@@ -2100,16 +2462,36 @@ fn source_rows(files: &[DiffFile], rows: &[DisplayRow]) -> Vec<FileRows> {
     file_rows
 }
 
-fn changed_groups(rows: &[DisplayRow]) -> Vec<usize> {
-    let changed = |row: &DisplayRow| matches!(row, DisplayRow::Code { changed: true, .. });
-    rows.iter()
+/// The first row of each change: of each run of changed rows, or in a marked
+/// document, of each changed mark, where an empty mark stops at the line
+/// after its boundary, or at the last line after the end.
+fn change_rows(files: &[DiffFile], rows: &[DisplayRow], file_rows: &[FileRows]) -> Vec<usize> {
+    let changed = |row: &DisplayRow| {
+        matches!(row, DisplayRow::Code { changed: true, .. })
+            && files[row.file()].marks().is_empty()
+    };
+    let mut groups = rows
+        .iter()
         .enumerate()
         .filter_map(|(ix, row)| {
             (changed(row)
                 && (ix == 0 || !changed(&rows[ix - 1]) || rows[ix - 1].file() != row.file()))
             .then_some(ix)
         })
-        .collect()
+        .collect::<Vec<_>>();
+    for (document, rows) in files.iter().zip(file_rows) {
+        let last = rows.modified.len().saturating_sub(1);
+        groups.extend(
+            document
+                .marks()
+                .stops()
+                .iter()
+                .filter_map(|stop| rows.modified.get((*stop).min(last)).copied().flatten()),
+        );
+    }
+    groups.sort_unstable();
+    groups.dedup();
+    groups
 }
 
 const SIDE_BIT: u64 = 1 << 40;
@@ -2147,6 +2529,18 @@ fn hunk_ends(document: &DiffFile) -> Vec<usize> {
     hunk_end
 }
 
+/// Whether a collapsed fragment must end before each pair, and at the end,
+/// because a mark lies on the boundary there.
+fn fold_breaks(document: &DiffFile) -> Vec<bool> {
+    let mut breaks = vec![false; document.pairs().len() + 1];
+    for &at in document.marks().breaks() {
+        if let Some(slot) = breaks.get_mut(at) {
+            *slot = true;
+        }
+    }
+    breaks
+}
+
 /// Which pairs show as code: changes with their context, expanded ranges,
 /// and collapsed ranges shorter than `min_collapsed_lines`. Nested folds
 /// hide only the outermost level of each range not yet expanded.
@@ -2171,19 +2565,26 @@ fn visible_pairs(
     // Interval boundaries avoid repeatedly filling overlapping context windows.
     // Projection remains linear in source lines plus the number of disclosures.
     let mut boundaries = vec![0isize; pairs.len() + 1];
+    let breaks = fold_breaks(document);
     if let Some(context) = context {
         let mut ix = 0;
         while ix < pairs.len() {
-            if !pairs[ix].is_changed() {
+            if !document.fold_kept(ix) {
                 ix += 1;
                 continue;
             }
             let start = ix;
-            while ix < pairs.len() && ix < hunk_end[start] && pairs[ix].is_changed() {
+            while ix < pairs.len() && ix < hunk_end[start] && document.fold_kept(ix) {
                 ix += 1;
             }
             boundaries[start.saturating_sub(context).max(hunk_start[start])] += 1;
             boundaries[ix.saturating_add(context).min(hunk_end[start])] -= 1;
+        }
+        // A boundary between two lines keeps context on both sides, like an
+        // empty change. Marks exist only on whole documents, without hunks.
+        for &at in document.marks().breaks() {
+            boundaries[at.saturating_sub(context)] += 1;
+            boundaries[at.saturating_add(context).min(pairs.len())] -= 1;
         }
     } else {
         boundaries[0] += 1;
@@ -2213,7 +2614,11 @@ fn visible_pairs(
             continue;
         }
         let start = ix;
-        while ix < pairs.len() && ix < hunk_end[start] && !visible[ix] {
+        while ix < pairs.len()
+            && ix < hunk_end[start]
+            && !visible[ix]
+            && (ix == start || !breaks[ix])
+        {
             ix += 1;
         }
         if ix - start < min_collapsed_lines {
@@ -2229,21 +2634,34 @@ fn visible_pairs(
 /// Level `k` leaves `context << k` lines beside each change; an edge at the
 /// hunk's start or end leaves none. A level hiding fewer than
 /// `min_collapsed_lines` lines does not exist, and equal levels are one.
+#[cfg(test)]
 pub(crate) fn fold_levels(
     range: Range<usize>,
     hunk: Range<usize>,
     context: usize,
     min_collapsed_lines: usize,
 ) -> Vec<Range<usize>> {
+    let edges = [range.start == hunk.start, range.end == hunk.end];
+    edge_fold_levels(range, edges, context, min_collapsed_lines)
+}
+
+/// Like [`fold_levels`], with whether each end of `range` is an edge that
+/// leaves no context, rather than a change.
+fn edge_fold_levels(
+    range: Range<usize>,
+    edges: [bool; 2],
+    context: usize,
+    min_collapsed_lines: usize,
+) -> Vec<Range<usize>> {
     let mut levels: Vec<Range<usize>> = Vec::new();
     for level in 0..3 {
         let shift = context << level;
-        let start = if range.start == hunk.start {
+        let start = if edges[0] {
             range.start
         } else {
             range.start.saturating_add(shift)
         };
-        let end = if range.end == hunk.end {
+        let end = if edges[1] {
             range.end
         } else {
             range.end.saturating_sub(shift)
@@ -2308,19 +2726,25 @@ pub(crate) fn fold_segments(
     for hunk in document.hunks() {
         hunk_bounds[hunk.pairs()].fill(hunk.pairs());
     }
+    let breaks = fold_breaks(document);
     let mut segments = Vec::new();
     let mut ix = 0;
     while ix < pairs.len() {
-        if pairs[ix].is_changed() {
+        if document.fold_kept(ix) {
             ix += 1;
             continue;
         }
         let hunk = hunk_bounds[ix].clone();
         let start = ix;
-        while ix < hunk.end && !pairs[ix].is_changed() {
+        while ix < hunk.end && !document.fold_kept(ix) && (ix == start || !breaks[ix]) {
             ix += 1;
         }
-        let levels = fold_levels(start..ix, hunk, context, min_collapsed_lines);
+        // A boundary between lines is a change of no lines, not an edge.
+        let edges = [
+            start == hunk.start && !breaks[start],
+            ix == hunk.end && !breaks[ix],
+        ];
+        let levels = edge_fold_levels(start..ix, edges, context, min_collapsed_lines);
         if !levels.is_empty() {
             segments.push(FoldSegment {
                 range: start..ix,
@@ -2346,6 +2770,48 @@ fn nested_visible_pairs(
         }
     }
     visible
+}
+
+/// The zero-based line indices a run of pairs covers on `side`, if any.
+fn pair_lines(document: &DiffFile, pairs: &Range<usize>, side: DiffSide) -> Option<Range<usize>> {
+    let pairs = &document.pairs()[pairs.clone()];
+    let line = |pair: &super::document::LinePair| match side {
+        DiffSide::Original => pair.original(),
+        DiffSide::Modified => pair.modified(),
+    };
+    let first = pairs.iter().find_map(line)?;
+    let last = pairs.iter().rev().find_map(line)?;
+    Some(first..last + 1)
+}
+
+/// A collapsed fold at least partly in the viewport, from
+/// [`DiffState::visible_folds`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiffVisibleFold {
+    path: SharedString,
+    lines: [Option<Range<usize>>; 2],
+    level: usize,
+    y: Pixels,
+}
+
+impl DiffVisibleFold {
+    /// The [`super::DiffFile::path`] of the file the fold is in.
+    pub fn path(&self) -> &SharedString {
+        &self.path
+    }
+    /// The one-based source lines the fold hides on `side`, with an
+    /// exclusive end; `None` when it hides none there.
+    pub fn lines(&self, side: DiffSide) -> Option<&Range<usize>> {
+        self.lines[side as usize].as_ref()
+    }
+    /// How many expanded levels hold the fold: 0 for an outermost fold.
+    pub fn level(&self) -> usize {
+        self.level
+    }
+    /// The top of the fold row relative to the viewport's top.
+    pub fn y(&self) -> Pixels {
+        self.y
+    }
 }
 
 /// The line ranges a run of pairs covers on each side, one-based with an
@@ -2397,6 +2863,7 @@ fn project_file(
     let pairs = document.pairs();
     let hunks = document.hunks();
     let hunk_end = hunk_ends(document);
+    let breaks = fold_breaks(document);
     let mut hunk_ix = 0;
     let mut ix = 0;
     while ix < pairs.len() {
@@ -2412,7 +2879,11 @@ fn project_file(
         }
         if !visible[ix] {
             let start = ix;
-            while ix < pairs.len() && ix < hunk_end[start] && !visible[ix] {
+            while ix < pairs.len()
+                && ix < hunk_end[start]
+                && !visible[ix]
+                && (ix == start || !breaks[ix])
+            {
                 ix += 1;
             }
             rows.push(DisplayRow::Fold {
@@ -2450,7 +2921,7 @@ fn project_file(
                 file,
                 original: pair.original(),
                 modified: pair.modified(),
-                changed: pair.is_changed(),
+                changed: document.pair_changed(ix),
             });
             ix += 1;
         }
