@@ -630,7 +630,11 @@ fn render_diff(
         .map(|file| file.line_number_digits())
         .max()
         .unwrap_or(1);
-    let row_height = font_size * 1.6;
+    // Whole device pixels: the list lays each row out on the pixel grid, so
+    // a fractional height would leave unmeasured rows shorter than measured
+    // ones and the patch would grow as it scrolls.
+    let scale = window.scale_factor();
+    let row_height = (font_size * 1.6 * scale).round() / scale;
     // Nested folds keep a lane before the line numbers for the anchor that
     // folds an expanded level again.
     let fold_lane = if props.line_number && state.nested_folds() {

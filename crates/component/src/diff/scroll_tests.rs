@@ -586,3 +586,27 @@ fn the_thumb_keeps_its_length_in_the_frame_the_width_changes(cx: &mut TestAppCon
         );
     }
 }
+
+#[gpui::test]
+fn measuring_rows_leaves_the_patch_height_unchanged(cx: &mut TestAppContext) {
+    let (state, cx) = long_patch(cx);
+    let height = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let list = state.read(cx).list();
+            list.max_offset_for_scrollbar().y + list.viewport_bounds().size.height
+        })
+    };
+    let before = height(cx);
+    state.update(cx, |state, _| state.list().scroll_to_end());
+    for _ in 0..3 {
+        draw(cx);
+    }
+    // Rows are laid out in whole device pixels; a hint off by a fraction of
+    // a pixel grows the patch as rows are measured, so a drag to the end
+    // stops short of the last row.
+    let after = height(cx);
+    assert!(
+        (after - before).abs() < px(0.5),
+        "{before:?} before the end was measured, {after:?} after"
+    );
+}
