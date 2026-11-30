@@ -325,7 +325,7 @@ fn parse_inline_children(
             }
         }
     }
-    normalize_inline_boundaries(paragraph)
+    normalize_inline_boundaries(paragraph, cx.markdown_extensions.preserves_white_space())
 }
 
 /// Drops a text node's leading white space when the previous rendered
@@ -337,7 +337,10 @@ fn parse_inline_children(
 /// The source mapping shifts with the trim: the removed white space's
 /// segments and marks drop or shrink with it, so selection and copy still
 /// land on the source the surviving characters were drawn from.
-fn normalize_inline_boundaries(paragraph: &mut Paragraph) -> String {
+///
+/// With `preserve` set, white space stays as written and only the rendered
+/// text is collected.
+fn normalize_inline_boundaries(paragraph: &mut Paragraph, preserve: bool) -> String {
     let mut at_line_start = true;
     let mut previous_white_space = false;
     let mut text = String::new();
@@ -368,7 +371,7 @@ fn normalize_inline_boundaries(paragraph: &mut Paragraph) -> String {
             .map(|(range, _)| range.start)
             .min();
         let leading = leading.min(code_start.unwrap_or(leading));
-        if leading > 0 && (at_line_start || previous_white_space) {
+        if !preserve && leading > 0 && (at_line_start || previous_white_space) {
             trim_leading_white_space(node, leading);
         }
         if node.text.is_empty() {
@@ -969,7 +972,12 @@ fn parse_paragraph(
             // re-aligns over the folded bytes on its own. Leading runs at a
             // line break — after `<br>` or a hard break — are dropped by
             // `normalize_inline_boundaries`, which sees the nodes whole.
-            text = collapse_white_space(&val.value.replace("\r\n", " ").replace(['\n', '\r'], " "));
+            let reflowed = val.value.replace("\r\n", " ").replace(['\n', '\r'], " ");
+            text = if cx.markdown_extensions.preserves_white_space() {
+                reflowed
+            } else {
+                collapse_white_space(&reflowed)
+            };
             paragraph.push(mapped_inline(source, text.clone(), node, cx))
         }
         Node::Emphasis(val) => {
@@ -2221,6 +2229,36 @@ mod tests {
             paragraphs,
             ["two spaces", "Text after.", "line one\nline two"]
         );
+    }
+
+    /// With white space preserved, a run of spaces and the indentation after
+    /// a hard break are drawn as written; soft breaks still reflow.
+    #[test]
+    fn white_space_stays_as_written_when_preserved() {
+        let mut cx = NodeContext {
+            markdown_extensions: Arc::new(MarkdownExtensions::default().preserve_white_space(true)),
+            ..NodeContext::default()
+        };
+        let document = parse(
+            "two  spaces\nwrapped\\\n&#32;&#32;indented\\\n&#9;tab",
+            &mut cx,
+        )
+        .unwrap();
+        let paragraphs: Vec<String> = document
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                BlockNode::Paragraph(paragraph) => Some(
+                    paragraph
+                        .children
+                        .iter()
+                        .map(|node| node.text.as_ref())
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(paragraphs, ["two  spaces wrapped\n  indented\n\ttab"]);
     }
 
     /// A code span keeps its white space, so a fold that starts when the run

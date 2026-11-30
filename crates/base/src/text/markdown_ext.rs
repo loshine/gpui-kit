@@ -250,6 +250,7 @@ pub struct MarkdownExtensions {
     enable_mdx: bool,
     enable_frontmatter: bool,
     disable_raw_html: bool,
+    preserve_white_space: bool,
     block_parsers: Vec<Arc<MarkdownBlockParserFn>>,
     block_renderers: HashMap<SharedString, Arc<MarkdownBlockRenderFn>>,
     inline_parsers: Vec<Arc<MarkdownInlineParserFn>>,
@@ -301,6 +302,24 @@ impl MarkdownExtensions {
         self.disable_raw_html = !enabled;
         self.bump_revision();
         self
+    }
+
+    /// Set whether spaces and tabs are drawn as written (off by default).
+    ///
+    /// By default a paragraph folds white space the way HTML draws it: a run
+    /// of spaces becomes one, and white space at the start of a line after a
+    /// hard break is dropped. When `true`, runs and leading white space stay
+    /// as written, as `white-space: pre-wrap` draws them, so text whose
+    /// spacing carries meaning, such as a commit message, keeps its
+    /// alignment. Soft line breaks still reflow to the available width.
+    pub fn preserve_white_space(mut self, enabled: bool) -> Self {
+        self.preserve_white_space = enabled;
+        self.bump_revision();
+        self
+    }
+
+    pub(crate) fn preserves_white_space(&self) -> bool {
+        self.preserve_white_space
     }
 
     /// Register a parser for block-level Markdown AST nodes.
@@ -427,6 +446,7 @@ impl MarkdownExtensions {
             && self.enable_mdx == other.enable_mdx
             && self.enable_frontmatter == other.enable_frontmatter
             && self.disable_raw_html == other.disable_raw_html
+            && self.preserve_white_space == other.preserve_white_space
             && self.block_parsers.len() == other.block_parsers.len()
             && self.block_renderers.len() == other.block_renderers.len()
             && self.inline_parsers.len() == other.inline_parsers.len()
