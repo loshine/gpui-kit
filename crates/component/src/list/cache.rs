@@ -11,11 +11,13 @@ pub(crate) enum RowEntry {
     SectionFooter(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct MeasuredEntrySize {
     pub(crate) item_size: Size<Pixels>,
-    pub(crate) section_header_size: Size<Pixels>,
-    pub(crate) section_footer_size: Size<Pixels>,
+    /// By section index; a section past the end has no header.
+    pub(crate) section_header_sizes: Vec<Size<Pixels>>,
+    /// By section index; a section past the end has no footer.
+    pub(crate) section_footer_sizes: Vec<Size<Pixels>>,
 }
 
 impl RowEntry {
@@ -192,7 +194,20 @@ impl RowsCache {
 
         let mut entries_sizes = vec![];
         let mut total_items_count = 0;
-        self.measured_size = measured_size;
+        let header_size = |section: usize| {
+            measured_size
+                .section_header_sizes
+                .get(section)
+                .copied()
+                .unwrap_or_default()
+        };
+        let footer_size = |section: usize| {
+            measured_size
+                .section_footer_sizes
+                .get(section)
+                .copied()
+                .unwrap_or_default()
+        };
         self.sections = Rc::new(new_sections);
         self.entities = Rc::new(
             self.sections
@@ -206,7 +221,7 @@ impl RowsCache {
                     }
 
                     children.push(RowEntry::SectionHeader(section));
-                    entries_sizes.push(measured_size.section_header_size);
+                    entries_sizes.push(header_size(section));
                     for row in 0..*items_count {
                         children.push(RowEntry::Entry(IndexPath {
                             section,
@@ -216,11 +231,12 @@ impl RowsCache {
                         entries_sizes.push(measured_size.item_size);
                     }
                     children.push(RowEntry::SectionFooter(section));
-                    entries_sizes.push(measured_size.section_footer_size);
+                    entries_sizes.push(footer_size(section));
                     children
                 })
                 .collect(),
         );
+        self.measured_size = measured_size;
         self.entries_sizes = Rc::new(entries_sizes);
         self.items_count = total_items_count;
     }

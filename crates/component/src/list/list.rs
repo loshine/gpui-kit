@@ -545,19 +545,30 @@ where
                 .layout_as_root(available_space, window, cx);
         }
 
-        if let Some(mut el) = self
-            .delegate
-            .render_section_header(0, window, cx)
-            .map(|r| r.into_any_element())
-        {
-            measured_size.section_header_size = el.layout_as_root(available_space, window, cx);
-        }
-        if let Some(mut el) = self
-            .delegate
-            .render_section_footer(0, window, cx)
-            .map(|r| r.into_any_element())
-        {
-            measured_size.section_footer_size = el.layout_as_root(available_space, window, cx);
+        // Each section measures its own header and footer: one with a title can
+        // follow one without, and a size taken from the first would draw the
+        // title over the next row. Sections without rows are not drawn.
+        for section in 0..sections_count {
+            let mut header = gpui::Size::default();
+            let mut footer = gpui::Size::default();
+            if self.delegate.items_count(section, cx) > 0 {
+                if let Some(mut el) = self
+                    .delegate
+                    .render_section_header(section, window, cx)
+                    .map(|r| r.into_any_element())
+                {
+                    header = el.layout_as_root(available_space, window, cx);
+                }
+                if let Some(mut el) = self
+                    .delegate
+                    .render_section_footer(section, window, cx)
+                    .map(|r| r.into_any_element())
+                {
+                    footer = el.layout_as_root(available_space, window, cx);
+                }
+            }
+            measured_size.section_header_sizes.push(header);
+            measured_size.section_footer_sizes.push(footer);
         }
 
         self.rows_cache
@@ -1069,6 +1080,99 @@ mod measurement_tests {
                 assert_eq!(height.get(), px(36.), "reset releases the held height");
             }
         }
+    }
+
+    /// Sections whose headers and footers differ: `None` draws nothing.
+    struct Sections {
+        counts: Vec<usize>,
+        headers: Vec<Option<f32>>,
+        footers: Vec<Option<f32>>,
+    }
+
+    impl ListDelegate for Sections {
+        type Item = ListItem;
+        fn sections_count(&self, _: &App) -> usize {
+            self.counts.len()
+        }
+        fn items_count(&self, section: usize, _: &App) -> usize {
+            self.counts[section]
+        }
+        fn set_selected_index(
+            &mut self,
+            _: Option<IndexPath>,
+            _: &mut Window,
+            _: &mut Context<ListState<Self>>,
+        ) {
+        }
+        fn render_item(
+            &mut self,
+            index: IndexPath,
+            _: &mut Window,
+            _: &mut Context<ListState<Self>>,
+        ) -> Option<ListItem> {
+            Some(ListItem::new(index.row).h(px(30.)))
+        }
+        fn render_section_header(
+            &mut self,
+            section: usize,
+            _: &mut Window,
+            _: &mut Context<ListState<Self>>,
+        ) -> Option<impl IntoElement> {
+            self.headers[section].map(|height| div().h(px(height)))
+        }
+        fn render_section_footer(
+            &mut self,
+            section: usize,
+            _: &mut Window,
+            _: &mut Context<ListState<Self>>,
+        ) -> Option<impl IntoElement> {
+            self.footers[section].map(|height| div().h(px(height)))
+        }
+    }
+
+    #[gpui::test]
+    fn each_section_measures_its_own_header_and_footer(cx: &mut TestAppContext) {
+        cx.update(crate::init);
+        let window = cx.add_empty_window();
+        window.draw(
+            gpui::point(px(0.), px(0.)),
+            size(px(300.), px(300.)),
+            |window, cx| {
+                let list = cx.new(|cx| {
+                    ListState::new(
+                        Sections {
+                            counts: vec![1, 0, 2],
+                            headers: vec![None, Some(99.), Some(20.)],
+                            footers: vec![Some(6.), Some(99.), None],
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                list.update(cx, |list, cx| {
+                    list.prepare_items_if_needed(window, cx);
+                    let heights: Vec<f32> = list
+                        .rows_cache
+                        .entries_sizes
+                        .iter()
+                        .map(|size| size.height.as_f32())
+                        .collect();
+                    // Section 0: no header, a row, a footer. Section 1 has no rows
+                    // and is not drawn. Section 2: a header, two rows, no footer.
+                    assert_eq!(heights, [0., 30., 6., 20., 30., 30., 0.]);
+
+                    // A header that changes height is measured again.
+                    list.delegate.headers[2] = Some(24.);
+                    list.prepare_items_if_needed(window, cx);
+                    let position = list
+                        .rows_cache
+                        .position_of(&IndexPath::new(0).section(2))
+                        .unwrap();
+                    assert_eq!(list.rows_cache.entries_sizes[position - 1].height, px(24.));
+                });
+                div()
+            },
+        );
     }
 
     #[gpui::test]

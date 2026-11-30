@@ -48,7 +48,8 @@ pub trait ListDelegate: Sized + 'static {
 
     /// Render the section header at the given index, default is None.
     ///
-    /// NOTE: Every header should have same height.
+    /// Each section's header is measured on its own, so headers may differ in
+    /// height, and a section may have none.
     fn render_section_header(
         &mut self,
         section: usize,
@@ -60,7 +61,7 @@ pub trait ListDelegate: Sized + 'static {
 
     /// Render the section footer at the given index, default is None.
     ///
-    /// NOTE: Every footer should have same height.
+    /// Each section's footer is measured on its own, like the header.
     fn render_section_footer(
         &mut self,
         section: usize,
