@@ -136,12 +136,9 @@ fn a_new_diff_asks_for_a_frame_once_the_viewport_is_measured(cx: &mut TestAppCon
     let state = cx.new(|cx| {
         DiffState::new([fixture::modified("file.txt", "a\n", "b\n")], cx).with_mode(DiffMode::Split)
     });
-    let (_, cx) = cx.add_window_view({
-        let state = state.clone();
-        move |_, _| Host {
-            state,
-            width: px(600.),
-        }
+    let (_, cx) = cx.add_window_view(move |_, _| Host {
+        state,
+        width: px(600.),
     });
     cx.run_until_parked();
 

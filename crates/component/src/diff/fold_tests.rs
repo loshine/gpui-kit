@@ -243,9 +243,7 @@ mod rendered {
     }
 
     fn click(cx: &mut VisualTestContext, selector: String, left: bool) {
-        let bounds = cx
-            .debug_bounds(selector.clone().leak())
-            .expect("fold column");
+        let bounds = cx.debug_bounds(selector.leak()).expect("fold column");
         let x = if left {
             bounds.left() + px(4.)
         } else {

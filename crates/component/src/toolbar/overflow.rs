@@ -362,7 +362,6 @@ impl RenderOnce for ToolbarOverflowRow {
                     .key_context(PANEL_CONTEXT)
                     .on_action({
                         let state = state.clone();
-                        let chevron_focus = chevron_focus.clone();
                         move |_: &Cancel, window, cx| {
                             state.update(cx, |state, cx| state.close(cx));
                             window.focus(&chevron_focus, cx);
