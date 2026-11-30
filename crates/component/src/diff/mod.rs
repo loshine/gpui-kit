@@ -26,9 +26,9 @@ pub use state::{DiffEvent, DiffFoldMemory, DiffScrollAnchor, DiffState, DiffVisi
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, App, Axis, ClickEvent, ClipboardItem, Context, ElementId, Entity, Focusable as _,
-    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyBinding, ListOffset,
-    MouseButton, ParentElement as _, Pixels, RenderOnce, SharedString,
+    AnyElement, App, Axis, ClickEvent, ClipboardItem, Context, ElementId, Entity, EntityId,
+    Focusable as _, HighlightStyle, Hsla, InteractiveElement as _, IntoElement, KeyBinding,
+    ListOffset, MouseButton, ParentElement as _, Pixels, RenderOnce, SharedString,
     StatefulInteractiveElement as _, StyleRefinement, Styled, TextRun, Window, div, list, point,
     prelude::FluentBuilder as _, px,
 };
@@ -836,6 +836,10 @@ fn render_diff(
             state.geometry().clone(),
             props.on_text_hover.clone(),
         ))
+        // The list drops every row height in a frame its width changes. Hint
+        // them again before the scrollbars below measure the content, or the
+        // thumb is sized for the rendered rows alone while a window resizes.
+        .child(rehint_row_heights(cx.entity(), window.current_view()))
         .when(has_rows && !soft_wrap, |this| {
             this.child(
                 ScrollableMask::new(Axis::Horizontal, &horizontal).id("diff-horizontal-wheel"),
@@ -961,9 +965,6 @@ fn render_diff(
                     let view = window.current_view();
                     move |bounds, window, cx| {
                         let changed = state.update(cx, |state, cx| {
-                            // Runs after the list's prepaint, which drops
-                            // every row height when its width changes.
-                            let rehinted = state.keep_row_height_hint();
                             // The estimate shapes the widest candidates only;
                             // grow to fit any wider line once it is painted.
                             let painted = if soft_wrap {
@@ -979,7 +980,7 @@ fn render_diff(
                                     mode,
                                 )
                             };
-                            let changed = state.record_paint(bounds.size, painted) || rehinted;
+                            let changed = state.record_paint(bounds.size, painted);
                             state.report_painted_scroll(cx);
                             changed
                         });
@@ -1043,6 +1044,21 @@ fn render_diff(
         })
         .refine_style(&props.style)
         .into_any_element()
+}
+
+/// Restores the row height hint once the list has laid out for this frame.
+fn rehint_row_heights(state: Entity<DiffState>, view: EntityId) -> impl IntoElement {
+    gpui::canvas(
+        move |_, window, cx| {
+            if state.update(cx, |state, _| state.keep_row_height_hint()) {
+                // The list placed its rows without the hint; lay out again.
+                window.on_next_frame(move |_, cx| cx.notify(view));
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .size_full()
 }
 
 fn body_focused(state: &DiffState, window: &Window, cx: &mut Context<DiffState>) -> bool {
@@ -2920,9 +2936,9 @@ mod mark_tests;
 #[cfg(test)]
 mod newline_tests;
 #[cfg(test)]
-mod pointer_tests;
-#[cfg(test)]
 mod one_side_tests;
+#[cfg(test)]
+mod pointer_tests;
 #[cfg(test)]
 mod position_tests;
 #[cfg(test)]

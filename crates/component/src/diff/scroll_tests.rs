@@ -511,3 +511,78 @@ fn an_anchor_inside_a_collapsed_range_stops_at_the_fold_row(cx: &mut TestAppCont
     assert_eq!(rows_after, rows_before);
     assert!(matches!(row, Some(DisplayRow::Fold { .. })), "{row:?}");
 }
+
+/// A host whose width the test changes, as dragging the window edge does.
+struct ResizedHost {
+    state: Entity<DiffState>,
+    width: gpui::Pixels,
+}
+
+impl Render for ResizedHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(self.width)
+            .h(px(200.))
+            .child(Diff::new(&self.state).size_full())
+    }
+}
+
+/// The height of the vertical thumb painted in the last frame, along the
+/// right edge of a diff that ends at `right`.
+fn thumb_height(cx: &mut VisualTestContext, right: f32) -> f32 {
+    cx.update(|window, _| {
+        let scale = window.scale_factor();
+        window
+            .painted_quads()
+            .iter()
+            .map(|quad| quad.bounds)
+            .filter(|bounds| {
+                let left = bounds.origin.x.0 / scale;
+                let width = bounds.size.width.0 / scale;
+                let height = bounds.size.height.0 / scale;
+                left >= right - 20. && left + width <= right && height > 0. && height < 190.
+            })
+            .map(|bounds| bounds.size.height.0 / scale)
+            .fold(f32::INFINITY, f32::min)
+    })
+}
+
+#[gpui::test]
+fn the_thumb_keeps_its_length_in_the_frame_the_width_changes(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        crate::init(cx);
+        crate::Theme::set_scrollbar_mode(crate::scroll::ScrollbarMode::Always, cx);
+    });
+    let original = (0..LINES)
+        .map(|ix| format!("old {ix}\n"))
+        .collect::<String>();
+    let modified = (0..LINES)
+        .map(|ix| format!("new {ix}\n"))
+        .collect::<String>();
+    let state =
+        cx.new(|cx| DiffState::new([fixture::modified("long.txt", &original, &modified)], cx));
+    let (host, cx) = cx.add_window_view(move |_, _| ResizedHost {
+        state,
+        width: px(400.),
+    });
+    for _ in 0..3 {
+        draw(cx);
+    }
+    let before = thumb_height(cx, 400.);
+    assert!(before.is_finite() && before < 100., "thumb {before}");
+    for width in [390., 380., 370.] {
+        host.update(cx, |host, cx| {
+            host.width = px(width);
+            cx.notify();
+        });
+        // One frame only: the list drops its row heights in this very frame.
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+        let after = thumb_height(cx, width);
+        assert!(
+            (after - before).abs() < 1.,
+            "thumb {after} at width {width}, {before} before"
+        );
+    }
+}
