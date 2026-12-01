@@ -258,6 +258,11 @@ impl AlertDialog {
         self
     }
     #[doc(hidden)]
+    pub fn identity(mut self, id: usize) -> Self {
+        self.0 = self.0.identity(id);
+        self
+    }
+    #[doc(hidden)]
     pub fn focus_handle(mut self, value: FocusHandle) -> Self {
         self.0 = self.0.focus_handle(value);
         self

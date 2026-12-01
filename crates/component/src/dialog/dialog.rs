@@ -252,6 +252,9 @@ impl BaseDialogRoot {
     fn layer(self, index: usize, topmost: bool) -> Self {
         map_base_root!(self, layer(index, topmost))
     }
+    fn identity(self, id: usize) -> Self {
+        map_base_root!(self, identity(id))
+    }
     fn focus_handle(self, focus: FocusHandle) -> Self {
         map_base_root!(self, focus_handle(focus))
     }
@@ -744,7 +747,11 @@ impl RenderOnce for Dialog {
                         self.base
                             .take()
                             .expect("Dialog base host is always present")
-                            .layer(self.id, is_topmost)
+                            // Paint by stacking index: ids only grow, and a long
+                            // session's dialogs would otherwise reach the popup
+                            // priority and cover their own menus.
+                            .layer(layer_ix, is_topmost)
+                            .identity(self.id)
                             // Base anchors the host to the whole viewport, which includes the
                             // client-decoration shadow inset; keep it and its backdrop inside
                             // the visible window frame.
@@ -1207,6 +1214,48 @@ pub(crate) mod tests {
             assert!(!window.has_active_dialog(cx));
         });
         assert!(cx.debug_bounds("dialog-0").is_none());
+    }
+
+    /// Dialog ids only grow while a window lives. Painting by id put a long
+    /// session's dialogs at or above the popup priority, so menus opened in
+    /// them painted beneath the dialog; the stacking index keeps them on top.
+    #[gpui::test]
+    fn popups_paint_above_a_dialog_after_many_dialogs(cx: &mut TestAppContext) {
+        let cx = window(cx, size(px(1000.), px(800.)));
+        for _ in 0..gpui_base::POPUP_PRIORITY {
+            open(cx, |dialog, _, _| dialog.title("Earlier").child("body"));
+            cx.update(|window, cx| window.close_dialog(cx));
+        }
+        open(cx, |dialog, _, _| {
+            dialog.title("Latest").child(
+                gpui::deferred(
+                    div()
+                        .debug_selector(|| "popup".into())
+                        .size(px(40.))
+                        .bg(gpui::red()),
+                )
+                .with_priority(gpui_base::POPUP_PRIORITY),
+            )
+        });
+        let popup = cx.debug_bounds("popup").expect("popup painted");
+        let scale = cx.update(|window, _| window.scale_factor());
+        let x = f32::from(popup.center().x) * scale;
+        let y = f32::from(popup.center().y) * scale;
+        let top = cx.update(|window, _| {
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|quad| {
+                    let bounds = quad.bounds;
+                    bounds.origin.x.0 <= x
+                        && x <= bounds.origin.x.0 + bounds.size.width.0
+                        && bounds.origin.y.0 <= y
+                        && y <= bounds.origin.y.0 + bounds.size.height.0
+                })
+                .max_by_key(|quad| quad.order)
+                .expect("quads under the popup")
+        });
+        assert_eq!(top.background.as_solid(), Some(gpui::red()));
     }
 
     #[gpui::test]

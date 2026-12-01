@@ -126,7 +126,10 @@ pub struct Dialog {
     focus: FocusHandle,
     role: Role,
     accessibility_label: Option<SharedString>,
+    /// The stacking index: the host paints above every dialog with a lower one.
     layer: usize,
+    /// Names the host's element state when it must outlive a change of `layer`.
+    identity: Option<usize>,
     keyboard: bool,
     overlay_closable: bool,
     topmost: bool,
@@ -429,6 +432,7 @@ impl Dialog {
             role: Role::Dialog,
             accessibility_label: None,
             layer: 0,
+            identity: None,
             keyboard: true,
             overlay_closable: true,
             topmost: true,
@@ -503,6 +507,14 @@ impl Dialog {
         self.topmost = topmost;
         self
     }
+    /// Keys the host's element state and focus scope to `id` rather than to
+    /// its stacking index, so they survive dialogs beneath it closing. The
+    /// paint order still follows [`Dialog::layer`].
+    #[doc(hidden)]
+    pub fn identity(mut self, id: usize) -> Self {
+        self.identity = Some(id);
+        self
+    }
     #[doc(hidden)]
     pub fn focus_handle(mut self, value: FocusHandle) -> Self {
         self.focus = value;
@@ -550,12 +562,13 @@ impl RenderOnce for Dialog {
         let escape_change = self.on_open_change.clone();
         let confirm_change = self.on_open_change.clone();
         let backdrop_change = self.on_open_change.clone();
+        let identity = self.identity.unwrap_or(self.layer);
         let viewport = window.viewport_size();
 
         deferred(
             anchored().position(point(px(0.), px(0.))).child(
                 div()
-                    .id(("dialog-host", self.layer))
+                    .id(("dialog-host", identity))
                     .test_support()
                     .absolute()
                     .top_0()
@@ -572,7 +585,7 @@ impl RenderOnce for Dialog {
                         this.aria_label(label)
                     })
                     .track_focus(&self.focus)
-                    .focus_trap(format!("dialog-{}", self.layer), &self.focus)
+                    .focus_trap(format!("dialog-{identity}"), &self.focus)
                     .when(self.keyboard, |this| this.key_context(CONTEXT))
                     .map(|this| {
                         let request_cancel = request_close.clone();
