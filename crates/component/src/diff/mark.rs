@@ -16,6 +16,7 @@ pub struct DiffMark {
     color: Option<Hsla>,
     changed: bool,
     fold_boundary: bool,
+    outline: bool,
     /// Emphasized byte ranges of the mark's lines, by line.
     emphasis: Vec<(usize, Vec<Range<usize>>)>,
 }
@@ -28,6 +29,7 @@ impl DiffMark {
             color: None,
             changed: false,
             fold_boundary: false,
+            outline: false,
             emphasis: Vec::new(),
         }
     }
@@ -49,6 +51,14 @@ impl DiffMark {
     /// its lines and their context like a change, without counting it as one.
     pub fn with_fold_boundary(mut self, fold_boundary: bool) -> Self {
         self.fold_boundary = fold_boundary;
+        self
+    }
+    /// Outlines the mark instead of filling it, the way IntelliJ IDEA draws a
+    /// resolved change: no background and no emphasis, only a dashed line of
+    /// its [color](Self::with_color) along its top and bottom. An empty
+    /// outlined mark draws its line between two lines dashed too.
+    pub fn with_outline(mut self, outline: bool) -> Self {
+        self.outline = outline;
         self
     }
     /// Emphasizes byte ranges of the mark's line `line`, relative to the
@@ -77,6 +87,9 @@ impl DiffMark {
     pub fn is_fold_boundary(&self) -> bool {
         self.fold_boundary
     }
+    pub fn is_outline(&self) -> bool {
+        self.outline
+    }
 
     /// Whether folding keeps the mark's lines and context.
     fn keeps(&self) -> bool {
@@ -98,8 +111,9 @@ pub(crate) struct MarkIndex {
     /// Boundaries between lines that unchanged fragments do not fold across,
     /// with context kept on both sides; sorted.
     breaks: Vec<usize>,
-    /// Lines drawn between two lines, by the boundary each is drawn at; sorted.
-    gaps: Vec<(usize, Hsla)>,
+    /// Lines drawn between two lines, by the boundary each is drawn at, and
+    /// whether each is dashed; sorted.
+    gaps: Vec<(usize, Hsla, bool)>,
     /// The first line of each changed mark, or the boundary of an empty one;
     /// sorted.
     stops: Vec<usize>,
@@ -126,7 +140,7 @@ impl MarkIndex {
                     index.breaks.push(start);
                 }
                 if let Some(color) = mark.color {
-                    index.gaps.push((start, color));
+                    index.gaps.push((start, color, mark.outline));
                 }
             } else {
                 index.line_marks[start..end].fill(Some(ix as u32));
@@ -140,7 +154,8 @@ impl MarkIndex {
             if mark.changed {
                 index.stops.push(start);
             }
-            for (line, ranges) in &mark.emphasis {
+            // An outlined mark draws no emphasis.
+            for (line, ranges) in mark.emphasis.iter().filter(|_| !mark.outline) {
                 let Some(content) = contents.get(*line).filter(|_| (start..end).contains(line))
                 else {
                     continue;
@@ -163,7 +178,7 @@ impl MarkIndex {
             .sort_by_key(|(line, range)| (*line, range.start));
         index.breaks.sort_unstable();
         index.breaks.dedup();
-        index.gaps.sort_by_key(|(at, _)| *at);
+        index.gaps.sort_by_key(|(at, _, _)| *at);
         index.stops.sort_unstable();
         index.stops.dedup();
         index.marks = marks;
@@ -197,12 +212,13 @@ impl MarkIndex {
             .take_while(move |(at, _)| *at == line)
             .map(|(_, range)| range.clone())
     }
-    /// The color of the line drawn at the boundary before `line`.
-    pub(crate) fn gap_at(&self, boundary: usize) -> Option<Hsla> {
-        let at = self.gaps.partition_point(|(at, _)| *at < boundary);
+    /// The color of the line drawn at the boundary before `line`, and
+    /// whether it is dashed.
+    pub(crate) fn gap_at(&self, boundary: usize) -> Option<(Hsla, bool)> {
+        let at = self.gaps.partition_point(|(at, _, _)| *at < boundary);
         self.gaps
             .get(at)
-            .filter(|(at, _)| *at == boundary)
-            .map(|(_, color)| *color)
+            .filter(|(at, _, _)| *at == boundary)
+            .map(|(_, color, dashed)| (*color, *dashed))
     }
 }

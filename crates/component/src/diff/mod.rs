@@ -21,7 +21,9 @@ pub use document::{
 pub use mark::DiffMark;
 pub use parser::{DiffParseError, DiffParseOptions};
 pub use presentation::{DiffInlineUnit, inline_changes_between};
-pub use state::{DiffEvent, DiffFoldMemory, DiffScrollAnchor, DiffState, DiffVisibleFold};
+pub use state::{
+    DiffEvent, DiffFoldMemory, DiffLineEdit, DiffScrollAnchor, DiffState, DiffVisibleFold,
+};
 
 use std::{collections::HashMap, rc::Rc, sync::Arc};
 
@@ -244,6 +246,7 @@ pub struct Diff {
     soft_wrap: bool,
     split_ratio: f32,
     scrollbar_side: Side,
+    line_number_side: Side,
     header: HeaderSlots,
     annotations: Rc<Annotations>,
     annotation_content: Option<AnnotationRenderer>,
@@ -251,6 +254,7 @@ pub struct Diff {
     span_highlights: Rc<SpanHighlights>,
     gutter_markers: Rc<GutterMarkers>,
     gutter_marker_content: Option<MarkerRenderer>,
+    gutter_marker_columns: usize,
     divider_markers: Rc<GutterMarkers>,
     divider_marker_content: Option<MarkerRenderer>,
     on_add_annotation: Option<RangeHandler>,
@@ -284,6 +288,7 @@ impl Diff {
             soft_wrap: false,
             split_ratio: 0.5,
             scrollbar_side: Side::Right,
+            line_number_side: Side::Left,
             header: HeaderSlots::default(),
             annotations: Rc::default(),
             annotation_content: None,
@@ -291,6 +296,7 @@ impl Diff {
             span_highlights: Rc::default(),
             gutter_markers: Rc::default(),
             gutter_marker_content: None,
+            gutter_marker_columns: 1,
             divider_markers: Rc::default(),
             divider_marker_content: None,
             on_add_annotation: None,
@@ -316,6 +322,16 @@ impl Diff {
     /// own beside the code, so the line numbers stay uncovered.
     pub fn scrollbar_side(mut self, side: Side) -> Self {
         self.scrollbar_side = side;
+        self
+    }
+    /// Places the line numbers before or after the code. Default is
+    /// [`Side::Left`]. On the right they follow the code and its markers, and
+    /// stay along the right edge while the code scrolls sideways beneath
+    /// them. Only single-column rows, those of [`DiffMode::Unified`] and of
+    /// files shown in one column, place them on the right; the two sides of a
+    /// split row keep them before their code.
+    pub fn line_number_side(mut self, side: Side) -> Self {
+        self.line_number_side = side;
         self
     }
     /// Shows a header above each file. Default is true.
@@ -418,7 +434,15 @@ impl Diff {
         self.gutter_markers = Rc::new(GutterMarkers::new(markers));
         self
     }
-    /// Renders each gutter marker within a lane one row high and wide.
+    /// Widens the marker lane to `columns` squares one row high, for markers
+    /// that hold several controls side by side. Default is one; zero counts
+    /// as one.
+    pub fn gutter_marker_columns(mut self, columns: usize) -> Self {
+        self.gutter_marker_columns = columns.max(1);
+        self
+    }
+    /// Renders each gutter marker within a lane one row high and as wide as
+    /// [`Self::gutter_marker_columns`] squares.
     ///
     /// Return a focusable control such as a small ghost button labeled with
     /// [`DiffGutterMarker::label`], so the marker works with the pointer and
@@ -650,7 +674,12 @@ fn render_diff(
     let mode = state.mode();
     let soft_wrap = props.soft_wrap;
     let marker_lane = !props.gutter_markers.is_empty() && props.gutter_marker_content.is_some();
-    let lane_width = if marker_lane { row_height } else { px(0.) };
+    let marker_columns = if marker_lane {
+        props.gutter_marker_columns
+    } else {
+        0
+    };
+    let lane_width = row_height * marker_columns as f32;
     let divider = mode == DiffMode::Split
         && !props.divider_markers.is_empty()
         && props.divider_marker_content.is_some();
@@ -661,7 +690,7 @@ fn render_diff(
         font_family.clone(),
         mode,
         props.line_number,
-        marker_lane,
+        marker_columns,
         divider,
         soft_wrap,
         props.split_ratio,
@@ -726,6 +755,15 @@ fn render_diff(
         column_width,
         modified_width,
         split_offset,
+        numbers_right: props.line_number_side == Side::Right,
+        pinned: (
+            (-state.horizontal_scroll().offset().x).max(px(0.)),
+            if viewport_width > px(0.) {
+                viewport_width
+            } else {
+                content_width
+            },
+        ),
         font_size,
         row_height,
         gutter_width,
@@ -1085,6 +1123,11 @@ struct CodePresentation {
     /// The modified column in split mode.
     modified_width: Pixels,
     split_offset: Option<Pixels>,
+    /// Single-column rows place the line numbers after the code.
+    numbers_right: bool,
+    /// How far the code is scrolled sideways, and the viewport width, which
+    /// single-column rows with numbers on the right are pinned to.
+    pinned: (Pixels, Pixels),
     font_size: Pixels,
     row_height: Pixels,
     gutter_width: Pixels,
@@ -1135,6 +1178,12 @@ impl CodePresentation {
             side,
             document.line_number(side, ix),
         )
+    }
+
+    /// Whether the rows of `file` place their line numbers after the code.
+    fn numbers_right(&self, file: usize) -> bool {
+        self.numbers_right
+            && (self.mode != DiffMode::Split || self.single_column_side(file).is_some())
     }
 
     /// The side shown in the file's only column, or `None` for split columns.
@@ -1716,27 +1765,77 @@ fn render_conflict(
 /// marked document line uses it over its mark's color.
 pub const CHANGE_BACKGROUND_OPACITY: f32 = 0.12;
 
-/// The lines a marked document draws at the boundaries above and, after the
-/// last line, below the line `ix`.
+/// The lines a marked document draws along line `ix`; see [`mark_edges`].
 fn gap_lines(
     document: &DiffFile,
     side: DiffSide,
     ix: usize,
     code: &CodePresentation,
 ) -> impl Iterator<Item = AnyElement> {
+    let thickness = (code.row_height / 16.).max(px(1.)).round();
+    mark_edges(document, side, ix).into_iter().map(move |edge| {
+        let line = div().absolute().left_0().right_0();
+        let line = if edge.dashed {
+            let line = line.border_color(edge.color).border_dashed();
+            if edge.top {
+                line.border_t(thickness)
+            } else {
+                line.border_b(thickness)
+            }
+        } else {
+            line.h(thickness).bg(edge.color)
+        };
+        if edge.top {
+            line.top_0()
+        } else {
+            line.bottom_0()
+        }
+        .into_any_element()
+    })
+}
+
+/// A line a marked document draws along the top or bottom of a line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MarkEdge {
+    pub(crate) color: Hsla,
+    pub(crate) top: bool,
+    pub(crate) dashed: bool,
+}
+
+/// The lines a marked document draws along line `ix`: the lines of empty
+/// marks at the boundary above it and, after the last line, below it, and an
+/// outlined mark's edges along its first and last lines.
+pub(crate) fn mark_edges(document: &DiffFile, side: DiffSide, ix: usize) -> Vec<MarkEdge> {
+    if side != DiffSide::Modified {
+        return Vec::new();
+    }
     let marks = document.marks();
     let last = ix + 1 == document.lines_count(side);
-    let above = marks.gap_at(ix).filter(|_| side == DiffSide::Modified);
-    let below = marks
-        .gap_at(ix + 1)
-        .filter(|_| side == DiffSide::Modified && last);
-    let thickness = (code.row_height / 16.).max(px(1.)).round();
-    [(above, true), (below, false)]
-        .into_iter()
-        .filter_map(move |(color, top)| {
-            let line = div().absolute().left_0().right_0().h(thickness).bg(color?);
-            Some(if top { line.top_0() } else { line.bottom_0() }.into_any_element())
-        })
+    let mut edges = Vec::new();
+    let mut push = |line: Option<(Hsla, bool)>, top: bool| {
+        if let Some((color, dashed)) = line {
+            edges.push(MarkEdge { color, top, dashed });
+        }
+    };
+    push(marks.gap_at(ix), true);
+    push(marks.gap_at(ix + 1).filter(|_| last), false);
+    if let Some(mark) = marks.mark(ix).filter(|mark| mark.is_outline())
+        && let Some(color) = mark.color()
+    {
+        push((mark.lines().start == ix).then_some((color, true)), true);
+        push((mark.lines().end == ix + 1).then_some((color, true)), false);
+    }
+    edges
+}
+
+/// The background of a marked document's line `ix`: its mark's color, unless
+/// the mark is outlined.
+pub(crate) fn mark_fill(document: &DiffFile, side: DiffSide, ix: usize) -> Option<Hsla> {
+    document
+        .marks()
+        .mark(ix)
+        .filter(|mark| side == DiffSide::Modified && !mark.is_outline())
+        .and_then(|mark| mark.color())
 }
 
 fn conflict_tint(part: Option<ConflictPart>, cx: &App) -> Hsla {
@@ -2306,11 +2405,16 @@ fn render_unified_cell(
             Some((DiffSide::Modified, modified)),
         ]
     };
+    let pinned = code.numbers_right(file).then_some(code.pinned);
     v_flex()
-        .w(if single_column.is_some() {
-            code.content_width
-        } else {
-            code.column_width
+        .map(|this| match pinned {
+            // The row stays over the viewport; the code scrolls inside it.
+            Some((offset, width)) => this.w(width).relative().left(offset),
+            None => this.w(if single_column.is_some() {
+                code.content_width
+            } else {
+                code.column_width
+            }),
         })
         .id((
             if side == DiffSide::Original {
@@ -2488,12 +2592,9 @@ fn code_line(
                 .and_then(|conflict| conflict.part_of(ix))
         })
         .flatten();
-    // A marked document line takes its mark's color, painted like a change.
-    let mark = document
-        .marks()
-        .mark(ix)
-        .filter(|_| side == DiffSide::Modified);
-    let mark_color = mark.and_then(|mark| mark.color());
+    // A marked document line takes its mark's color, painted like a change;
+    // an outlined mark draws only its edges, in `gap_lines`.
+    let mark_color = mark_fill(document, side, ix);
     let status = if conflict_part.is_some() {
         conflict_tint(conflict_part, cx)
     } else if let Some(color) = mark_color {
@@ -2535,9 +2636,11 @@ fn code_line(
     } else {
         source_line.chunk_ranges().collect()
     };
+    let numbers_right = code.numbers_right(file);
     let split_offset = code
         .split_offset
-        .filter(|_| code.mode == DiffMode::Split && code.single_column_side(file).is_none());
+        .filter(|_| code.mode == DiffMode::Split && code.single_column_side(file).is_none())
+        .or(numbers_right.then_some(code.pinned.0));
     // A block container gives wrapped text a definite width to break at.
     let text = div()
         .map(|this| {
@@ -2599,7 +2702,11 @@ fn code_line(
         file,
         side,
         ix,
-        gutters_width + code.lane_width + code.rem / 2.,
+        if numbers_right {
+            code.rem / 2.
+        } else {
+            gutters_width + code.lane_width + code.rem / 2.
+        },
         &code,
         cx,
     );
@@ -2625,7 +2732,8 @@ fn code_line(
         div()
             .id("marker-lane")
             .flex_shrink_0()
-            .size(code.row_height)
+            .h(code.row_height)
+            .w(code.lane_width)
             .flex()
             .items_center()
             .justify_center()
@@ -2764,24 +2872,32 @@ fn code_line(
                 }
             })
         })
-        .when(code.line_number, |this| {
-            this.children(
+        .map(|this| {
+            let gutters = code.line_number.then(|| {
                 gutters
                     .into_iter()
                     .flatten()
-                    .map(|(side, ix)| render_gutter(file, side, ix, &code, cx)),
-            )
-        })
-        .children(marker_lane)
-        .child(indicator)
-        .map(|this| {
-            if split_offset.is_some() {
+                    .map(|(side, ix)| render_gutter(file, side, ix, &code, cx))
+                    .collect::<Vec<_>>()
+            });
+            let source = if split_offset.is_some() {
                 let clip = div().flex().flex_1().min_w_0().overflow_hidden();
                 #[cfg(test)]
                 let clip = clip.debug_selector(move || format!("split-code-{test_side}-{ix}"));
-                this.child(clip.child(source))
+                clip.child(source).into_any_element()
             } else {
-                this.child(source)
+                source.into_any_element()
+            };
+            if numbers_right {
+                this.child(indicator)
+                    .child(source)
+                    .children(marker_lane)
+                    .children(gutters.into_iter().flatten())
+            } else {
+                this.children(gutters.into_iter().flatten())
+                    .children(marker_lane)
+                    .child(indicator)
+                    .child(source)
             }
         })
         .children(add_button)
@@ -2932,9 +3048,13 @@ mod decoration_tests;
 #[cfg(test)]
 mod divider_tests;
 #[cfg(test)]
+mod document_marker_tests;
+#[cfg(test)]
 mod fold_tests;
 #[cfg(test)]
 mod header_tests;
+#[cfg(test)]
+mod line_number_side_tests;
 #[cfg(test)]
 mod mark_tests;
 #[cfg(test)]
@@ -2945,6 +3065,8 @@ mod one_side_tests;
 mod pointer_tests;
 #[cfg(test)]
 mod position_tests;
+#[cfg(test)]
+mod replace_tests;
 #[cfg(test)]
 mod review_tests;
 #[cfg(test)]

@@ -122,7 +122,7 @@ pub(crate) struct LayoutKey {
     font_family: SharedString,
     mode: DiffMode,
     line_number: bool,
-    marker_lane: bool,
+    marker_columns: usize,
     divider: bool,
     soft_wrap: bool,
     split_ratio: f32,
@@ -136,7 +136,7 @@ impl LayoutKey {
         font_family: SharedString,
         mode: DiffMode,
         line_number: bool,
-        marker_lane: bool,
+        marker_columns: usize,
         divider: bool,
         soft_wrap: bool,
         split_ratio: f32,
@@ -147,7 +147,7 @@ impl LayoutKey {
             font_family,
             mode,
             line_number,
-            marker_lane,
+            marker_columns,
             divider,
             soft_wrap,
             split_ratio,
@@ -888,6 +888,98 @@ impl DiffState {
         self.geometry.borrow_mut().clear();
         self.rebuild(true);
         self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
+        self.ensure_presentation(cx);
+        self.report_scroll(true, cx);
+        cx.notify();
+    }
+
+    /// Replaces the file at `file`'s path with a new reading of it whose
+    /// lines moved as `edits` say, keeping what [`Self::set_files`] resets:
+    /// the expanded folds, the selected lines and the scroll position, each
+    /// carried to its lines in the new reading. Folds and selections that an
+    /// edit touches fall back to their defaults; a selection touching an edit
+    /// shrinks or grows with it. Other files keep everything. A path the diff
+    /// does not show changes nothing.
+    ///
+    /// Meant for a whole document, such as one from
+    /// [`super::DiffFile::unchanged`], whose two sides have the same lines:
+    /// `edits` apply to both sides.
+    pub fn replace_file(&mut self, file: DiffFile, edits: &[DiffLineEdit], cx: &mut Context<Self>) {
+        let path = file.path().clone();
+        let Some(ix) = self.file_ix(&path) else {
+            return;
+        };
+        let memory = self.fold_memory(&path).map(|memory| memory.mapped(edits));
+        let expanded: Vec<[Range<usize>; 2]> = if self.nested_folds {
+            Vec::new()
+        } else {
+            self.expanded[ix]
+                .iter()
+                .filter_map(|pairs| side_lines(&self.files[ix], pairs))
+                .filter_map(|lines| map_line_pair(&lines, edits))
+                .collect()
+        };
+        let anchor = self.scroll_anchor().map(|anchor| {
+            if anchor.path != path {
+                return anchor;
+            }
+            let map = |line: Option<usize>| line.map(|line| map_line_start(line, edits));
+            DiffScrollAnchor {
+                original: map(anchor.original),
+                modified: map(anchor.modified),
+                ..anchor
+            }
+        });
+        let horizontal = self.horizontal_offset();
+        let selection = self.selected_lines.clone().map(|range| {
+            if *range.path() != path {
+                return range;
+            }
+            let end = map_line_end(range.end(), edits).max(map_line_start(range.start(), edits));
+            DiffLineRange::new(
+                path.clone(),
+                range.side(),
+                map_line_start(range.start(), edits),
+                end,
+            )
+            .with_end_side(range.end_side())
+        });
+
+        if let Some(window) = self.window
+            && self.selection_is_local(cx)
+        {
+            TextSelection::clear_for_window(window, cx);
+        }
+        self.files[ix] = file;
+        self.resolutions
+            .retain(|(resolved, _), _| *resolved != path);
+        self.expanded[ix] = Vec::new();
+        self.presentations[ix] = None;
+        self.presentation_generation += 1;
+        self.preparing = None;
+        self._presentation = Task::ready(());
+        self.layout = None;
+        self.geometry.borrow_mut().clear();
+        if let Some(memory) = &memory {
+            self.expanded[ix] = self.levels_to_restore(ix, memory);
+        } else {
+            let document = &self.files[ix];
+            self.expanded[ix] = expanded
+                .iter()
+                .filter_map(|lines| pairs_of_lines(document, lines))
+                .collect();
+        }
+        self.rebuild(true);
+        self.selected_lines = None;
+        self.selection_anchor = None;
+        self.selection_cursor = None;
+        self.selecting = false;
+        self.selection.set_local_selection(false, cx);
+        self.set_selected_lines(selection, cx);
+        if let Some(anchor) = anchor {
+            self.scroll_to_anchor(&anchor, DiffSide::Modified, cx);
+        }
+        self.set_horizontal_offset(horizontal, cx);
         self.ensure_presentation(cx);
         self.report_scroll(true, cx);
         cx.notify();
@@ -1692,6 +1784,14 @@ impl DiffState {
         let Some(file) = self.file_ix(path) else {
             return;
         };
+        self.expanded[file] = self.levels_to_restore(file, memory);
+        self.rebuild_at_anchor();
+        self.report_scroll(true, cx);
+        cx.notify();
+    }
+
+    /// The nested levels of the file at `file` that `memory` expands.
+    fn levels_to_restore(&self, file: usize, memory: &DiffFoldMemory) -> Vec<Range<usize>> {
         let document = &self.files[file];
         let mut expanded = Vec::new();
         for segment in fold_segments(document, self.context_lines, self.min_collapsed_lines) {
@@ -1702,10 +1802,7 @@ impl DiffState {
                 }
             }
         }
-        self.expanded[file] = expanded;
-        self.rebuild_at_anchor();
-        self.report_scroll(true, cx);
-        cx.notify();
+        expanded
     }
 
     /// The nested fold under the pointer, by file and first pair.
@@ -2879,10 +2976,95 @@ fn side_lines(document: &DiffFile, pairs: &Range<usize>) -> Option<[Range<usize>
     let lines = |side: DiffSide, first: Option<usize>, last: Option<usize>| {
         Some(document.line_number(side, first?)..document.line_number(side, last?) + 1)
     };
-    Some([
-        lines(DiffSide::Original, first.original(), last.original())?,
-        lines(DiffSide::Modified, first.modified(), last.modified())?,
-    ])
+    let original = lines(DiffSide::Original, first.original(), last.original());
+    let modified = lines(DiffSide::Modified, first.modified(), last.modified());
+    // A whole document has its lines on the modified side only; both sides
+    // are the same lines.
+    match (original, modified) {
+        (Some(original), Some(modified)) => Some([original, modified]),
+        (None, Some(lines)) | (Some(lines), None) => Some([lines.clone(), lines]),
+        (None, None) => None,
+    }
+}
+
+/// A run of a document's lines that a new reading replaced, for
+/// [`DiffState::replace_file`]: the lines `old` of the earlier reading became
+/// `new_len` lines. Lines are zero-based indices with an exclusive end, as in
+/// [`super::DiffMark`]; an empty `old` inserts before line `old.start`.
+///
+/// Edits of one replacement are sorted and do not overlap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLineEdit {
+    old: Range<usize>,
+    new_len: usize,
+}
+
+impl DiffLineEdit {
+    pub fn new(old: Range<usize>, new_len: usize) -> Self {
+        Self { old, new_len }
+    }
+}
+
+/// Where the 1-based `line` of the earlier reading starts in the new one: a
+/// line an edit replaced moves to the start of what replaced it.
+fn map_line_start(line: usize, edits: &[DiffLineEdit]) -> usize {
+    map_line(line, edits, false)
+}
+
+/// Where the 1-based `line` of the earlier reading ends in the new one: a
+/// line an edit replaced moves to the end of what replaced it.
+fn map_line_end(line: usize, edits: &[DiffLineEdit]) -> usize {
+    map_line(line, edits, true)
+}
+
+fn map_line(line: usize, edits: &[DiffLineEdit], end: bool) -> usize {
+    let ix = line.saturating_sub(1);
+    let mut shift: isize = 0;
+    for edit in edits {
+        if ix < edit.old.start {
+            break;
+        }
+        let new_start = (edit.old.start as isize + shift) as usize;
+        if ix < edit.old.end {
+            return if end {
+                (new_start + edit.new_len).max(1)
+            } else {
+                new_start + 1
+            };
+        }
+        shift += edit.new_len as isize - edit.old.len() as isize;
+    }
+    (ix as isize + shift) as usize + 1
+}
+
+/// The 1-based, end-exclusive line ranges of both sides in the new reading,
+/// or `None` when an edit touches them.
+fn map_line_pair(lines: &[Range<usize>; 2], edits: &[DiffLineEdit]) -> Option<[Range<usize>; 2]> {
+    let map = |range: &Range<usize>| {
+        let touched = edits.iter().any(|edit| {
+            let (start, end) = (range.start - 1, range.end - 1);
+            if edit.old.is_empty() {
+                start < edit.old.start && edit.old.start < end
+            } else {
+                start < edit.old.end && edit.old.start < end
+            }
+        });
+        (!touched).then(|| map_line_start(range.start, edits)..map_line_start(range.end, edits))
+    };
+    Some([map(&lines[0])?, map(&lines[1])?])
+}
+
+/// The pairs of `document` showing exactly the 1-based, end-exclusive `lines`
+/// on both sides.
+fn pairs_of_lines(document: &DiffFile, lines: &[Range<usize>; 2]) -> Option<Range<usize>> {
+    let pairs = document.pairs();
+    let start = pairs.iter().position(|pair| {
+        pair.modified()
+            .is_some_and(|ix| document.line_number(DiffSide::Modified, ix) == lines[1].start)
+    })?;
+    let end = start + lines[1].len();
+    let range = start..end;
+    (end <= pairs.len() && side_lines(document, &range).as_ref() == Some(lines)).then_some(range)
 }
 
 /// What a file's nested folds looked like, to carry over to a new reading
@@ -2897,6 +3079,21 @@ pub struct DiffFoldMemory {
 }
 
 impl DiffFoldMemory {
+    /// The same folds in a new reading whose lines moved as `edits` say;
+    /// ranges an edit touches are forgotten.
+    fn mapped(&self, edits: &[DiffLineEdit]) -> Self {
+        let map = |ranges: &[[Range<usize>; 2]]| {
+            ranges
+                .iter()
+                .filter_map(|lines| map_line_pair(lines, edits))
+                .collect()
+        };
+        Self {
+            expanded: map(&self.expanded),
+            collapsed: map(&self.collapsed),
+        }
+    }
+
     /// Whether a level covering `lines` stays expanded: it lies within a
     /// remembered folded level on neither side and within a remembered
     /// expanded level on both. Any doubt keeps the default, folded.

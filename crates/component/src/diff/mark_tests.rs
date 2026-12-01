@@ -82,11 +82,44 @@ fn an_empty_range_is_drawn_between_two_lines() {
     ]);
     let marks = document.marks();
     // Above the third line, and below the last one.
-    assert_eq!(marks.gap_at(2), Some(color));
-    assert_eq!(marks.gap_at(5), Some(color));
+    assert_eq!(marks.gap_at(2), Some((color, false)));
+    assert_eq!(marks.gap_at(5), Some((color, false)));
     assert_eq!(marks.gap_at(3), None);
     // An empty range colors no line; a non-empty one colors only its lines.
     assert!((0..5).filter(|ix| marks.mark(*ix).is_some()).eq([3]));
+}
+
+#[test]
+fn an_outlined_mark_has_dashed_edges_and_no_fill() {
+    use super::{MarkEdge, mark_edges, mark_fill};
+    let color = hsla(0.3, 0.6, 0.5, 1.);
+    let outline = |lines| DiffMark::new(lines).with_color(color).with_outline(true);
+    let document = DiffFile::unchanged(PATH, &text(8)).with_marks([
+        outline(1..4).with_emphasis(2, [0..4]),
+        outline(5..6),
+        outline(7..7),
+        DiffMark::new(6..7).with_color(color),
+    ]);
+    let edges = |ix| mark_edges(&document, DiffSide::Modified, ix);
+    let edge = |top| MarkEdge {
+        color,
+        top,
+        dashed: true,
+    };
+    // The first line has the top edge, the last the bottom one, the middle none.
+    assert_eq!(edges(1), [edge(true)]);
+    assert_eq!(edges(2), []);
+    assert_eq!(edges(3), [edge(false)]);
+    // A one-line mark has both.
+    assert_eq!(edges(5), [edge(true), edge(false)]);
+    // An empty outlined mark draws its line dashed.
+    assert_eq!(edges(7), [edge(true)]);
+    // Only filled marks have a background, and outlined ones no emphasis.
+    assert_eq!(mark_fill(&document, DiffSide::Modified, 2), None);
+    assert_eq!(mark_fill(&document, DiffSide::Modified, 6), Some(color));
+    assert_eq!(document.marks().emphasis(2).count(), 0);
+    // The original side of a whole document draws nothing.
+    assert!(mark_edges(&document, DiffSide::Original, 1).is_empty());
 }
 
 #[gpui::test]
