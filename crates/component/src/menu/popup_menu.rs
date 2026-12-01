@@ -1748,6 +1748,29 @@ mod tests {
         assert_eq!(PopupMenuItem::element(|_, _| div()).a11y_label(), None);
     }
 
+    #[cfg(feature = "test-support")]
+    #[gpui::test]
+    fn disabled_items_are_disabled_for_assistive_technology(cx: &mut gpui::TestAppContext) {
+        cx.update(crate::init);
+        let (_, cx) = cx.add_window_view(|_, cx| {
+            PopupMenu::new(cx)
+                .item(PopupMenuItem::new("Open"))
+                .item(PopupMenuItem::new("Locked").disabled(true))
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let mut disabled = |label: &'static str| {
+            cx.update(|window, _| {
+                gpui_base::test_support::snapshots(window)
+                    .into_iter()
+                    .find(|snapshot| snapshot.label() == Some(label))
+                    .unwrap_or_else(|| panic!("{label} was not painted"))
+                    .disabled()
+            })
+        };
+        assert_eq!(disabled("Locked"), Some(true));
+        assert_ne!(disabled("Open"), Some(true));
+    }
+
     #[gpui::test]
     fn scrollable_menu_that_fits_has_nothing_to_scroll(cx: &mut gpui::TestAppContext) {
         cx.update(crate::init);

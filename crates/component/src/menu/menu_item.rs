@@ -4,7 +4,7 @@ use gpui::{
     ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
     StyleRefinement, Styled, Window, accesskit::Toggled, prelude::FluentBuilder as _,
 };
-use gpui_base::{LogicalStyledExt as _, TestSupportExt as _};
+use gpui_base::{A11yDisabledExt as _, LogicalStyledExt as _, TestSupportExt as _};
 use smallvec::SmallVec;
 
 #[derive(IntoElement)]
@@ -150,6 +150,8 @@ impl RenderOnce for MenuItemElement {
                 this.text_color(cx.theme().muted_foreground)
             })
             .children(self.children)
+            // Assistive technology must not read a grayed-out item as one that acts.
+            .a11y_disabled(self.disabled)
     }
 }
 
