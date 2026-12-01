@@ -162,3 +162,60 @@ fn the_top_line_stays_at_the_top(cx: &mut TestAppContext) {
     let after = state.read_with(cx, |state, _| state.scroll_anchor().unwrap().modified);
     assert_eq!(after, before.map(|line| line + 2));
 }
+
+/// [`document`] with line 30 no longer a change: the mark stays as a fold
+/// boundary, the way an application shows a resolved block.
+fn resolved(block: usize) -> Vec<DiffMark> {
+    let shift = block - 1;
+    vec![
+        DiffMark::new(9..9 + block).with_changed(true),
+        DiffMark::new(29 + shift..30 + shift).with_fold_boundary(true),
+    ]
+}
+
+#[gpui::test]
+fn setting_marks_keeps_the_text_folds_selection_and_top_line(cx: &mut TestAppContext) {
+    for nested in [true, false] {
+        let state = state(cx, document(1), nested);
+        expand_last_fold(&state, cx);
+        state.update(cx, |state, cx| {
+            state.set_selected_lines(selection(20, 21), cx);
+            state.scroll_to_anchor(
+                &super::DiffScrollAnchor {
+                    path: PATH.into(),
+                    original: Some(20),
+                    modified: Some(20),
+                    rows_above: 0,
+                    offset: gpui::px(0.),
+                },
+                DiffSide::Modified,
+                cx,
+            );
+        });
+        let top = state.read_with(cx, |state, _| state.scroll_anchor().unwrap().modified);
+        let text = state.read_with(cx, |state, _| {
+            state.files()[0].source(DiffSide::Modified).to_string()
+        });
+
+        // The same marks on a fresh reading, with the same fold expanded, is
+        // what setting them should show.
+        let expected = self::state(cx, document(1).with_marks(resolved(1)), nested);
+        expand_last_fold(&expected, cx);
+        let expected = expected.read_with(cx, |state, _| shown(state));
+
+        state.update(cx, |state, cx| state.set_marks(PATH, resolved(1), cx));
+        state.read_with(cx, |state, _| {
+            assert_eq!(shown(state), expected, "nested {nested}");
+            assert_eq!(state.selected_lines(), selection(20, 21));
+            assert_eq!(state.scroll_anchor().unwrap().modified, top);
+            assert_eq!(state.files()[0].source(DiffSide::Modified), text);
+            assert_eq!(
+                state.files()[0].marks().breaks().len(),
+                document(1).with_marks(resolved(1)).marks().breaks().len()
+            );
+        });
+        // An unknown path changes nothing.
+        state.update(cx, |state, cx| state.set_marks("other.txt", [], cx));
+        state.read_with(cx, |state, _| assert_eq!(shown(state), expected));
+    }
+}

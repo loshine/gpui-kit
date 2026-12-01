@@ -582,7 +582,15 @@ impl DiffFile {
         for side in [&mut inner.original, &mut inner.modified] {
             let source = side.source.clone();
             for line in &mut side.lines {
-                *line = line.redisplayed(&source, true);
+                // Printable ASCII and tabs have no abbreviation, so such a line
+                // already shows what marking would show. Most lines are like
+                // this, and rebuilding them would copy every line of the file.
+                let plain = source.as_bytes()[line.source()]
+                    .iter()
+                    .all(|&byte| matches!(byte, b' '..=b'~' | b'\t' | b'\r' | b'\n'));
+                if !plain {
+                    *line = line.redisplayed(&source, true);
+                }
             }
         }
         self
@@ -784,8 +792,15 @@ impl DiffFile {
     /// fragments as [`DiffMark`] sets; without marks the whole file is
     /// unchanged and shows every line. Other files ignore marks.
     pub fn with_marks(mut self, marks: impl IntoIterator<Item = DiffMark>) -> Self {
+        self.set_marks(marks);
+        self
+    }
+
+    /// Replaces the marks in place, like [`Self::with_marks`]. The document
+    /// is copied only when another handle shares it.
+    pub(crate) fn set_marks(&mut self, marks: impl IntoIterator<Item = DiffMark>) {
         if self.status() != DiffFileStatus::Unchanged {
-            return self;
+            return;
         }
         let source = self.source(DiffSide::Modified);
         let contents = self
@@ -795,7 +810,6 @@ impl DiffFile {
             .collect::<Vec<_>>();
         let marks = MarkIndex::new(marks.into_iter().collect(), &contents);
         Arc::make_mut(&mut self.inner).marks = marks;
-        self
     }
     /// Marks of a whole document, by line; each line is its own pair.
     pub(crate) fn marks(&self) -> &MarkIndex {

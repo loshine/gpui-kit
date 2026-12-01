@@ -15,7 +15,7 @@ use gpui_base::{TextSelection, TextSelectionContentKey, TextSelectionEvent, Text
 
 use super::{
     DiffAnnotation, DiffConflictResolution, DiffFile, DiffFileStatus, DiffInlineUnit,
-    DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
+    DiffLinePosition, DiffLineRange, DiffMark, DiffMode, DiffSide,
     conflict::ConflictPart,
     presentation::{
         DiffSyntaxHighlighter, FilePresentation, PresentationOptions, SyntaxHighlighters,
@@ -981,6 +981,55 @@ impl DiffState {
         }
         self.set_horizontal_offset(horizontal, cx);
         self.ensure_presentation(cx);
+        self.report_scroll(true, cx);
+        cx.notify();
+    }
+
+    /// Replaces the marks of the whole document at `path` (see
+    /// [`super::DiffFile::with_marks`]) without a new reading of it. The text
+    /// is the same, so its measured width and prepared presentation stay, and
+    /// so do the expanded folds, the selected lines and the scroll position;
+    /// only the rows whose folding changes are replaced in the list. A path
+    /// the diff does not show, or a file that is not a whole document,
+    /// changes nothing.
+    pub fn set_marks(
+        &mut self,
+        path: &str,
+        marks: impl IntoIterator<Item = DiffMark>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.file_ix(path) else {
+            return;
+        };
+        if self.files[ix].status() != DiffFileStatus::Unchanged {
+            return;
+        }
+        let memory = self.fold_memory(path);
+        let expanded: Vec<[Range<usize>; 2]> = if self.nested_folds {
+            Vec::new()
+        } else {
+            self.expanded[ix]
+                .iter()
+                .filter_map(|pairs| side_lines(&self.files[ix], pairs))
+                .collect()
+        };
+        let anchor = self.scroll_anchor();
+        self.files[ix].set_marks(marks);
+        self.expanded[ix] = match &memory {
+            Some(memory) => self.levels_to_restore(ix, memory),
+            None => {
+                let document = &self.files[ix];
+                expanded
+                    .iter()
+                    .filter_map(|lines| pairs_of_lines(document, lines))
+                    .collect()
+            }
+        };
+        self.geometry.borrow_mut().clear();
+        self.rebuild(false);
+        if let Some(anchor) = anchor {
+            self.scroll_to_anchor(&anchor, DiffSide::Modified, cx);
+        }
         self.report_scroll(true, cx);
         cx.notify();
     }

@@ -108,3 +108,20 @@ fn boxes_paint_in_both_modes_and_with_a_selection(cx: &mut TestAppContext) {
         draw(cx);
     }
 }
+
+#[test]
+fn only_lines_with_special_characters_change() {
+    // Plain lines, a tab, a CRLF line, a no-break space and an escape: every
+    // line shows what rebuilding it with marking on would show.
+    let text = "plain\n\tindented\r\ncrlf\r\nno\u{a0}break\nesc \u{1b}\nlast";
+    let file = DiffFile::unchanged("mixed.txt", text).with_special_characters();
+    let source = file.source(DiffSide::Modified);
+    for line in file.lines(DiffSide::Modified) {
+        let rebuilt = line.redisplayed(source, true);
+        assert_eq!(line.display(), rebuilt.display());
+    }
+    let lines = file.lines(DiffSide::Modified);
+    assert_eq!(lines[1].display().as_ref(), "    indented");
+    assert_ne!(lines[3].display().as_ref(), "no\u{a0}break");
+    assert_ne!(lines[4].display().as_ref(), "esc \u{1b}");
+}
